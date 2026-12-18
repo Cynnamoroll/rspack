@@ -28,6 +28,7 @@ impl PassExt for BuildChunkGraphPass {
       Ok(compilation)
     })
     .await?;
+    compilation.runtime_names.freeze();
     Ok(())
   }
 }

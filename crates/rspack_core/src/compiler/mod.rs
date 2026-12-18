@@ -153,6 +153,9 @@ impl Compiler {
     let plugin_driver = PluginDriver::new(options.clone(), plugins, resolver_factory.clone());
     let buildtime_plugin_driver =
       PluginDriver::new(options.clone(), buildtime_plugins, resolver_factory.clone());
+    // Every compiler using this cache shares its runtime names, so cached
+    // runtime specs stay in the same id space as the compiler that reads them.
+    let runtime_names = cache.runtime_names().clone();
     let cache = CompilerCache::new(cache, compiler_path.clone(), &options.cache);
     let loader_cache = create_loader_cache(&options, &cache);
     let incremental = Incremental::new_cold(options.incremental);
@@ -184,6 +187,7 @@ impl Compiler {
         output_filesystem.clone(),
         false,
         compiler_context.clone(),
+        runtime_names,
       ),
       compiler_path,
       output_filesystem,
@@ -302,6 +306,9 @@ impl Compiler {
     let compilation_logging = self.compilation.get_logging().clone();
     compilation_logging.clear();
     self.incremental_artifacts.reset();
+    // The new compilation keeps resolving the ids of the artifacts recovered
+    // from the previous one, so it inherits their runtime names.
+    let runtime_names = self.compilation.runtime_names.clone();
 
     fast_set(
       &mut self.compilation,
@@ -330,6 +337,7 @@ impl Compiler {
         self.output_filesystem.clone(),
         false,
         self.compiler_context.clone(),
+        runtime_names,
       ),
     );
     self.compile().await?;
@@ -347,6 +355,10 @@ impl Compiler {
   }
   #[instrument("Compiler:compile", target=TRACING_BENCH_TARGET,skip_all)]
   async fn compile(&mut self) -> Result<()> {
+    let runtime_names = self.compilation.runtime_names.clone();
+    runtime_names.unfreeze();
+    // A failing hook or a cancelled build can exit before the chunk graph pass freezes the pool.
+    let freeze_on_exit = scopeguard::guard(runtime_names, |names| names.freeze());
     let resolver_cache = self.compilation.resolver_cache.as_ref();
     self
       .resolver_factory
@@ -383,6 +395,7 @@ impl Compiler {
         &mut self.incremental_artifacts,
       )
       .await?;
+    drop(scopeguard::ScopeGuard::into_inner(freeze_on_exit));
     logger.time_end(start);
 
     // Consume plugin driver diagnostic
