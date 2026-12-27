@@ -5,11 +5,11 @@
 > 关于拆除这些硬屏障具体需要删除哪些公开 Hook / 非 Hook API 及流式插件替代模型，详见独立文档：[streaming-pipeline-api-removals.md](./streaming-pipeline-api-removals.md)。
 >
 > 配套文档：
-> - 核心数据结构与内存布局：[module-graph-data-structures.md](./module-graph-data-structures.md)
+> - 终态核心数据结构（全图 `ConcurrentArena` 重塑 `ModuleGraphData`）：[module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md)
 > - Make 阶段并发架构：[make-parallel-architecture.md](./make-parallel-architecture.md)
 > - Seal 阶段并发架构（兼容 Webpack）：[seal-parallel-architecture.md](./seal-parallel-architecture.md)
 > - 公开 API 裁撤清单与流式替代模型：[streaming-pipeline-api-removals.md](./streaming-pipeline-api-removals.md)
-> - 总执行方案与 Benchmark：[module-graph-flat-plan.md](./module-graph-flat-plan.md)
+> - 大重构 PoC 执行与评测方案：[module-static-enum-poc-plan.md](./module-static-enum-poc-plan.md)
 
 ---
 
@@ -25,7 +25,7 @@
    - 判定共享模块应归属哪个 Chunk（如 `minChunks >= 2`、公共 vendor 拆分）以及能否安全内联提升进单一 Chunk，必须看到指向该模块的全部 ChunkGroup。
 
 ### 1.2 核心架构洞察
-在我们设计的 **`ModuleIdx` + 冻结 `SegmentModuleStore` + `FrozenAdjacencyCsr` + `ModuleBitSet`** 之上：
+在我们设计的 **`ArenaIdx<T>`（`ModuleIdx` / `ConnectionIdx`）+ 全图冻结 `ConcurrentArena`（`ModuleGraphData`）+ `FrozenAdjacencyCsr` + `ModuleBitSet`** 之上：
 - 上述 2 个真正的同步点都是**纯整数图核**（不碰 AST、不碰源码字符串、不碰磁盘 I/O），2 万模块规模下合计只需 **5–15 ms**；
 - 真正消耗 90%+ 端到端时间与峰值内存的重活——**文件解析转译、代码生成、SourceMap、Minify 压缩、哈希计算、写盘 I/O**——**全部与全局同步点解耦，可以流式重叠执行**。
 

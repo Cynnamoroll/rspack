@@ -1,36 +1,56 @@
-# 大重构 PoC 执行方案：静态 `struct Module` + `build_results` 独立表 → Make 并发 → Seal 并发
+# 大重构 PoC 执行方案：全图 `ConcurrentArena` 重塑 `ModuleGraphData` → Make 并发 → Seal 并发
 
-> 本文档是按 **[module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md)（方案二：`16 B ModuleMeta` + `128 B #[repr(align(64))] struct Module / enum ModuleKind` + `8 B build_results` 独立表 + `ModuleView<'a>`）** 落地的**完整大重构 PoC 执行手册**。
+> 本文档是按 **[module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md)（通用 `ArenaIdx<T>` + 二合一 `ConcurrentArena<I, T, SEG_LEN>` 全面重塑 `ModuleGraphData`：`16 B ModuleMeta` + `128 B #[repr(align(64))] struct Module` + `8 B build_results` + `32 B Connection` + `24 B DependencyNode` + `ModuleGraphSealState` + `ModuleView<'a>`）** 落地的**完整大重构 PoC 执行手册**。
 >
 > 核心执行节奏严格分为 **3 大独立提交阶段 + 2 道全量 Benchmark 对比关卡**（以改造前基线为锚点）：
 > 1. **Stage 0（基线锁定）**：在改动前统一采集 `~/projects/rspack-ecosystem-benchmark` 与仓内 CI Benchmark（`walltime` + `benches` + 内存快照）的 `baseline`；
-> 2. **Stage 1（数据结构彻底重构，独立提交）**：通过 `ModuleView<'a>` 中间兼容态分步平滑迁移全仓调用点，落地三张分段表（`metas` + `modules` + `build_results`）、双向 `FrozenAdjacencyCsr`、伴随 Artifact 扁平化、`MakeArena` 与 N-API `ModuleBindingGuard`，全量测试通过后**单独提交**；
-> 3. **Stage 2（Make 阶段无锁直线并发改造，独立提交 + Bench Gate 1）**：彻底删除 `TaskLoop` 单写者调度器，切入 `tokio::spawn` work-stealing 直线流水线 + `papaya` 无锁去重 + `TlsCursor` 零原子占槽 + 分片 Staging 归并，**单独提交后跑全套 Bench 对比改造前 `baseline`**；
-> 4. **Stage 3（Seal 阶段全链路并行化改造，独立提交 + Bench Gate 2）**：落地 Per-Segment 原地无锁并行写、并行图算法（BFS / 分桶 `ExportsInfo` / 三步并发 Scope Hoisting）与跨 Pass DAG / Cache-Hot 融合，**单独提交后跑全套 Bench 同时对比 Stage 2 与改造前 `baseline`**。
+> 2. **Stage 1（数据结构彻底重构，独立提交）**：扩展 `rspack_allocative` 支持具名常量泛型容器，落地 `ArenaIdx<T>` + `IdxAllocator` + 二合一 `ConcurrentArena`，取消 `SegmentModuleStore` 并退役 `module_graph/rollback/*`，整体重塑 `ModuleGraphData` 与 `ModuleGraphSealState`，通过 `16 B ModuleView<'a>` 中间兼容态分步平滑迁移全仓调用点，全量测试通过后**单独提交**；
+> 3. **Stage 2（Make 阶段无锁直线并发改造，独立提交 + Bench Gate 1）**：彻底删除 `TaskLoop` 单写者调度器，切入 `tokio::spawn` work-stealing 直线流水线 + `papaya` 无锁前置去重 + 各域 `ConcurrentArena` 原地对位无锁直写（消灭 `staged_edges` / `staged_build_results` / 收尾 `ModuleMeta` 扫描投影），**单独提交后跑全套 Bench 对比改造前 `baseline`**；
+> 4. **Stage 3（Seal 阶段全链路并行化改造，独立提交 + Bench Gate 2）**：落地 Per-Segment 原地无锁并行写、并行图算法（BFS / 分桶 `ExportsInfo` / 基于 `ConcurrentArena` `is_seal` 段的三步并发 Scope Hoisting）与跨 Pass DAG / Cache-Hot 融合，**单独提交后跑全套 Bench 同时对比 Stage 2 与改造前 `baseline`**。
 
 ---
 
 ## 一、目标终态架构速览（Stage 1 完成后定格的底层布局）
 
 ```text
-ModuleIdx(NonZeroU32):
-  [31: is_seal(1b)] [30..29: module_kind(2b)] [28: has_layer(1b)] [27..25: hot_type(3b, 1..=7)]
-  [24..20: reserved(5b)] [19..8: seg_id(12b, 0..4095)] [7..0: offset(8b, 0..255)]
+ArenaIdx<T> (#[repr(transparent)] NonZeroU32 + PhantomData<fn() -> T>, Option<ArenaIdx<T>> == 4 B):
+  - ModuleIdx = ArenaIdx<Module> (MODULE_SEG_LEN = 256):
+      [31: is_seal(1b)] [30..29: module_kind(2b)] [28: has_layer(1b)] [27..25: hot_type(3b, 1..=7)]
+      [24..20: reserved(5b)] [19..8: seg_id(12b, 0..4095)] [7..0: offset(8b, 0..255)]
+  - ConnectionIdx = ArenaIdx<ModuleGraphConnection> (CONNECTION_SEG_LEN = 1024):
+      [31: is_seal(1b)] [30: valid=1(1b)] [29..22: reserved(8b)] [21..10: seg_id(12b)] [9..0: offset(10b)]
 
-SegmentModuleStore (三张 2 的幂次整页/整档分段表，共享同一 ModuleIdx 坐标空间):
-  1. metas: SegmentVec<ModuleMeta>                 // 16 B/槽 (4 个/Cache Line, offset << 4), 单段  4 KB
-  2. modules: SegmentVec<Module>                   // 128 B/槽 (#[repr(align(64))], offset << 7), 单段 32 KB
-  3. build_results: SegmentVec<Arc<ModuleBuildResult>> // 8 B/槽 (8 个/Cache Line, offset << 3), 单段  2 KB (2 万模块仅 160 KB 常驻 L2)
+ModuleGraphData (直接替代旧 ModuleGraphData + rollback/*，无 SegmentModuleStore 中间层):
+  1. 模块域 (共享 module_alloc: IdxAllocator<ModuleIdx, MODULE_SEG_LEN> + papaya id_to_idx):
+     - module_metas:  ConcurrentArena<ModuleIdx, ModuleMeta, MODULE_SEG_LEN>             //  16 B/槽,  4 KB/段
+     - module_data:   ConcurrentArena<ModuleIdx, Module, MODULE_SEG_LEN>                 // 128 B/槽, 32 KB/段 (#[repr(align(64))])
+     - build_results: ConcurrentArena<ModuleIdx, Arc<ModuleBuildResult>, MODULE_SEG_LEN> //   8 B/槽,  2 KB/段 (2 万模块仅 160 KB 常驻 L2)
+     - module_nodes:  ConcurrentArena<ModuleIdx, ModuleGraphNode, MODULE_SEG_LEN>        // issuer + all_dependencies + make 邻接集 (0 Overlay!)
+  2. 连接域 (conn_alloc: IdxAllocator<ConnectionIdx, CONNECTION_SEG_LEN>):
+     - connections:   ConcurrentArena<ConnectionIdx, ModuleGraphConnection, CONNECTION_SEG_LEN> // 32 B/槽, 32 KB/段
+  3. 依赖与异步块域 (100% Make 写入、Seal 纯只读，0 Overlay):
+     - dep_nodes:         ConcurrentArena<DependencyId, DependencyNode, DEP_SEG_LEN>      // 24 B/槽 (合并 dependencies + parents)
+     - dep_to_conn:       ConcurrentArena<DependencyId, ConnectionIdx, DEP_SEG_LEN>       //  4 B/槽,  4 KB/段
+     - dep_conditions:    ConcurrentArena<DependencyId, DependencyCondition, DEP_SEG_LEN> // 16 B/槽
+     - lazy_dependencies: ConcurrentBitSet<DependencyId, DEP_SEG_LEN>
+     - blocks:            papaya::HashMap<AsyncDependenciesBlockIdentifier, AsyncDependenciesBlockRef, FxBuildHasher>
+  4. Seal 瞬态层 (Watch reset() 时 drop_seal_segments() + self.seal = None 两行 O(1) 清空):
+     - seal: Option<ModuleGraphSealState> // frozen_adjacency + order_metas(12 B) + connection_overlay + adjacency_overlay + dep_meta_map + extra_bailouts
 ```
 
-- **编译期尺寸硬门禁**（在 `crates/rspack_core/src/module_graph/segment_vec.rs` 写入静态断言）：
+- **具名常量与 `rspack_allocative` 维护性准则**：
+  - 全仓代码一律使用具名常量（`MODULE_SEG_LEN`、`CONNECTION_SEG_LEN`、`DEP_SEG_LEN`、`ARENA_MAX_SEGS`），**禁止**为了迁就 `rspack_allocative` 反射而在结构定义里硬编码魔法字面量；在 `crates/rspack_allocative`（或 `ConcurrentArena` 显式 `impl Allocative`）中扩展常量泛型容器适配，从源头避免单态化符号名冲突。
+- **编译期尺寸硬门禁**（在 `crates/rspack_core/src/module_graph/concurrent_arena.rs` 写入静态断言）：
   ```rust
   const _: () = {
     assert!(std::mem::size_of::<Option<ModuleIdx>>() == 4);
+    assert!(std::mem::size_of::<Option<ConnectionIdx>>() == 4);
     assert!(std::mem::size_of::<Option<ModuleMeta>>() == 16);
     assert!(std::mem::size_of::<Option<Module>>() == 128);
     assert!(std::mem::align_of::<Module>() == 64);
     assert!(std::mem::size_of::<Option<Arc<ModuleBuildResult>>>() == 8);
+    assert!(std::mem::size_of::<Option<ModuleGraphConnection>>() == 32);
+    assert!(std::mem::size_of::<Option<DependencyNode>>() == 24);
     assert!(std::mem::size_of::<ModuleView<'static>>() == 16);
   };
   ```
@@ -40,12 +60,12 @@ SegmentModuleStore (三张 2 的幂次整页/整档分段表，共享同一 Modu
 > **核心原则**：本 PoC 的第一目标是**以最短工程路径验证架构上限与真实 Benchmark 收益**。凡是**物理上无内存搬迁、无多线程同址非原子写（Data Race）**，仅仅因为 Rust 借用检查器、生命周期级联传染或 N-API 安全守卫封装需要耗费大量重构成本的问题，**PoC 阶段一律果断用局部 `unsafe` 绕过，绝不恋战做类型体操**，并在最终输出结论中逐项如实列出。
 
 1. **优先允许直接用 `unsafe` 绕过的 4 类高摩擦点**：
-   - **N-API 模块绑定层（免做 `ModuleBindingGuard` 全套状态机）**：依托段 `Box<RawSegment<Module>>` / `Box<Segment<Module>>` 一旦分配定址永不搬迁的性质，N-API 层在 PoC 期可直接沿用/扩展轻量裸指针（如 `(NonNull<Module>, Option<NonNull<ModuleBuildResult>>)`）桥接 JS 访问，无需花费大量工时重构 `rspack_binding_api` 的双态 RAII `ModuleBindingGuard`；
-   - **`ModuleView<'a>` 跨 `async` Hook / 旧 Trait 的生命周期传染**：遇到 `async_trait`、复杂闭包或插件 Hook 因引入 `ModuleView<'a>` 触发 `'a` 生命周期大面积级联传染时，在已知 `SegmentModuleStore` 在当前编译阶段只读存活的作用域内，直接用局部 `unsafe { std::mem::transmute }` 擦除/桥接生命周期（与仓内现有 `rspack_parallel::scope` `token.used` 同级），避免无关 Hook 大面积改泛型；
-   - **按互不重叠 `seg_id` / `ModuleIdx` 的 Rayon 原地并行写**：Stage 2 收尾回填、Stage 3 按段并行写 Artifact 或按 `seg_id` 分桶原地修改 `ExportsInfoData` 时，只要算法分桶已保证不同线程访问的段/槽位互不相交，直接用 `UnsafeCell` / `SyncPtr`（`unsafe impl Send + Sync`）原地写，不在 PoC 期花时间封装复杂的 Safe 借用分割器；
-   - **`MakeArena` 与 `SegmentVec` 段移交与读取**：可直接用 `AtomicPtr<Segment<T>>` / `UnsafeCell` 配合 `unsafe { &*ptr }` 实现零开销无锁读与冻结移交，省去 `StealCell` 借用适配折腾。
+   - **N-API 模块绑定层（免做 `ModuleBindingGuard` 全套状态机）**：依托 `ConcurrentArena` 内 `Box<RawSegment<Module, MODULE_SEG_LEN>>` / `Box<Segment<Module, MODULE_SEG_LEN>>` 一旦分配定址永不搬迁的性质，N-API 层在 PoC 期可直接沿用/扩展轻量裸指针（如 `(NonNull<Module>, Option<NonNull<ModuleBuildResult>>)`）桥接 JS 访问，无需花费大量工时重构 `rspack_binding_api` 的双态 RAII `ModuleBindingGuard`；
+   - **`ModuleView<'a>` 跨 `async` Hook / 旧 Trait 的生命周期传染**：遇到 `async_trait`、复杂闭包或插件 Hook 因引入 `ModuleView<'a>` 触发 `'a` 生命周期大面积级联传染时，在已知 `ModuleGraphData` 在当前编译阶段只读存活的作用域内，直接用局部 `unsafe { std::mem::transmute }` 擦除/桥接生命周期（与仓内现有 `rspack_parallel::scope` `token.used` 同级），避免无关 Hook 大面积改泛型；
+   - **按互不重叠 `seg_id` / `ArenaIdx` 的 Rayon 原地并行写**：Stage 2 对位直写、Stage 3 按段并行写 Artifact 或按 `seg_id` 分桶原地修改 `ExportsInfoData` 时，只要算法/ID 唯一性已保证不同线程访问的段/槽位互不相交，直接用 `UnsafeCell` / `SyncPtr`（`unsafe impl Send + Sync`）原地写，不在 PoC 期花时间封装复杂的 Safe 借用分割器；
+   - **`ConcurrentArena` 段读取与冻结移交**：可直接用 `AtomicPtr` / `OnceBox` / `UnsafeCell` 配合 `unsafe { &*ptr }` 实现零开销无锁读与 `#[repr(transparent)]` 冻结移交。
 2. **不可触碰的物理底线（确保 Bench 数据 100% 真实有效）**：
-   - 严禁对未定址、仍可能 `Vec::realloc` 搬迁的内存持裸指针；严禁两个线程在无同步/未分桶下同时非原子写同一个 `ModuleIdx` 槽位（防止 Bench 崩溃或结果失真）。
+   - 严禁对未定址、仍可能 `Vec::realloc` 搬迁的内存持裸指针；严禁两个线程在无同步/未分桶下同时非原子写同一个槽位（防止 Bench 崩溃或结果失真）。
 3. **强制打标与结论归集规范**：
    - 代码中每一处 PoC 捷径必须统一加注释前缀：`// POC-UNSAFE(Uxx): <绕过的具体编译/架构问题> | <正式合入 main 时的安全收敛方案>`；
    - PoC 结束输出结论报告时，必须执行 `rg -n "POC-UNSAFE" crates/` 将全部绕过项汇总进**第八节《PoC `unsafe` 绕过问题与正式收敛清单》**。
@@ -108,7 +128,7 @@ cp -r output output-0-baseline
 
 ---
 
-## 三、Stage 1：数据结构彻底改造（渐进式 `ModuleView<'a>` 迁移，独立提交）
+## 三、Stage 1：数据结构彻底改造（全图 `ConcurrentArena` 重塑 `ModuleGraphData`，独立提交）
 
 > **本阶段铁律**：**只改数据结构、内存布局、CSR、Artifact 扁平化与访问接口，暂不改 `make` 阶段 `TaskLoop` 并发度与 `seal` 阶段 Pass 并行度**——既保证出了问题 100% 归因到数据结构，又能通过 4 个内部子提交（`1A → 1B → 1C → 1D`）让 `ModuleView<'a>` 平滑过渡，每一步 `cargo check --workspace` 全绿。
 
@@ -120,13 +140,19 @@ cp -r output output-0-baseline
    - 新增基于 `triomphe::ThinArc<(), u8>` 的 8 B `ThinStr`，将 `NormalModule::{request, user_request}` 改为 `Option<ThinStr>`，`raw_request` 改为 `Atom`；
    - 将 `RstestPlugin::optimize_dependencies`（`crates/rspack_plugin_rstest/src/plugin.rs:187`）对 `factory_meta` 的 Seal 越界写迁入 `SideEffectsStateArtifact`，使 `factory_meta` 退化为纯静态 `Option<FactoryMeta>`（1 B `Copy`）。
 
-### Step 1B：`SegmentVec`、`ModuleIdx`、`16 B ModuleMeta`、双向 `CSR` 与伴随 Artifact 扁平化
-1. 扩展 `StealCell::{empty, restore}`，实现 `crates/rspack_core/src/module_graph/segment_vec.rs`（`SegmentAllocator`、`Segment<T>`、`RawSegment<T>`、`SegmentVec<T>`、`SegmentOverlayTable<V>`、`ModuleBitSet`）与 `module_index.rs`（高 12 位带标签的 `ModuleIdx(NonZeroU32)`、`papaya::HashMap<ModuleIdentifier, ModuleIdx, FxBuildHasher>`、`SharedModuleIndexTable`）；升级 `PagedSlots` / `DenseIdOverlayMap` 走 `idx.slot_index()`。
-2. 实现 `16 B` `ModuleMeta`（`identifier` 8 B + `PackedBuildMeta(u32)` 4 B + `BuildInfoFlags(u16)` 2 B + `Option<FactoryMeta>` 1 B + `source_types_bits: u8` 1 B，单段 `4 KB`）。
-3. 实现 `CompactConnectionSet` 与 `FrozenAdjacencyCsr`（在 `finish_module_graph_pass` 后无条件调用 `freeze_adjacency()` 冻结出/入边切片并投影新增段的 `ModuleMeta`），扁平化 `ExportsInfoArtifact`、`AsyncModulesArtifact`、`ImportedByDeferModulesArtifact`，并同步维护 `cutout` / `reset` 清槽防 ABA 契约；在 `compiler/mod.rs` 的持久化 `Meta` 中接入 `last_module_count` / `last_connection_count` 预分配提示。
+### Step 1B：`ArenaIdx<T>` + `ConcurrentArena` + 整体重塑 `ModuleGraphData`（退役 `rollback/*`）
+1. **扩展 `rspack_allocative` 并落地通用并发分段原语**：
+   - 在 `crates/rspack_allocative` 补齐 `OnceBox` 与 const 泛型容器 `Allocative` 支持（保持全仓直接使用 `MODULE_SEG_LEN`、`CONNECTION_SEG_LEN`、`DEP_SEG_LEN`、`ARENA_MAX_SEGS` 具名常量）；
+   - 新增 `crates/rspack_core/src/module_graph/arena_idx.rs`（`ArenaItem`、`ArenaIdx<T>`、`ModuleIdx`、`ConnectionIdx`）与 `concurrent_arena.rs`（`IdxAllocator`、持 `Weak<ModuleGraphData>` + 双会话槽 `[SessionCursor; 2]` 的统一多域 `TlsCursor`、`Segment`、`RawSegment`、无冗余内层 `Arc` 的 `ConcurrentArena`、持 `Arc<ModuleGraphData>` 的 `OwnedArenaSlot`、`ConcurrentBitSet`、`ModuleBitSet`），并将外层 `ModuleGraph` 改为 `pub struct ModuleGraph { inner: Arc<ModuleGraphData> }`。
+2. **整体替换 `ModuleGraphData`（无 `SegmentModuleStore`，整目录删除 `module_graph/rollback/*`）**：
+   - **模块域**：`id_to_idx`（`papaya::HashMap` + `FxBuildHasher`）、`module_alloc`、`module_metas`（`16 B/槽`）、`module_data`、`build_results`、`module_nodes`（拆出纯 Make 拓扑核 `issuer: ModuleIssuerIdx` + `all_dependencies: Box<[DependencyId]>` + `CompactConnectionSet`，0 `OverlayMap`）；
+   - **连接域**：`conn_alloc` + `connections: ConcurrentArena<ConnectionIdx, ModuleGraphConnection, CONNECTION_SEG_LEN>`（4 个模块字段全换 `ModuleIdx`，压至 **`32 B/槽`**）；
+   - **依赖与异步块域（100% Make 写入、0 Overlay）**：合并 `dependencies` + `dependency_id_to_parents` 为 `dep_nodes`（**`24 B/槽`**）、`dep_to_conn`（**`4 B/槽`**）、`dep_conditions`（`16 B/槽`）、`lazy_dependencies: ConcurrentBitSet`、`blocks: papaya::HashMap`；
+   - **Seal 瞬态层 `seal: Option<ModuleGraphSealState>`**：收纳 `frozen_adjacency`（`out_edges` 直接按父模块 `all_dependencies` AST 源码序排列，`in_edges` 按 `(original_module_id, index_in_parent)` 确定性排序）、`order_metas: Vec<ModuleOrderMeta>`（`12 B/槽`，承接 `CodeSplitter` 的 `depth / pre_order / post_order`，彻底消灭全图 `MGM` 深拷贝）、`connection_overlay`、`adjacency_overlay`、`dep_meta_map`、`extra_bailouts`；`ModuleGraph::reset()` 收敛为 `drop_seal_segments()` + `self.seal = None`。
+3. **伴随 Artifact 扁平化**：扁平化 `ExportsInfoArtifact`、`AsyncModulesArtifact`、`ImportedByDeferModulesArtifact` 对齐 `ModuleIdx::slot_index()`，同步维护 `cutout` 清槽防 ABA 契约。
 
-### Step 1C：`ModuleView<'a>` 中间兼容态平滑迁移 + `build_results` 独立拆表（核心过渡技巧）
-为了避免一次性修改全仓 20+ 个 crate 的几百处调用导致长时间无法编译，采用**「先上双指针视图 `ModuleView<'a>` 兼容旧 trait，再拆 `build_results` 表，最后收口 `enum ModuleKind`」**的三步桥接法：
+### Step 1C：`ModuleView<'a>` 中间兼容态平滑迁移 + `build_results` 独立拆表
+采用**「先上双指针视图 `ModuleView<'a>` 兼容旧方法名，再拆 `build_results` 表，最后收口 `enum ModuleKind`」**的三步桥接法：
 
 1. **第一小步：引入 `16 B` `ModuleView<'a>` 并提供同名方法集**：
    ```rust
@@ -136,19 +162,16 @@ cp -r output output-0-baseline
      pub build_result: &'a ModuleBuildResult, // 8 B
    }
    ```
-   - 在 `ModuleView<'a>` 上直接实现 `DependenciesBlock`、`Diagnosable` 以及与旧 `&dyn Module` **100% 同名同签名**的固有方法：`.identifier()`、`.module_type()`、`.build_info()`、`.build_meta()`、`.build_result()`、`.get_dependencies()`、`.get_blocks()`、`.source_types()`、`.size()`、`.readable_identifier()`、`.lib_ident()`、`.name_for_condition()`、`.as_normal()`、`.downcast_plugin_ref::<T>()`；
-   - 让 `ModuleGraph::module_by_identifier` / `module_by_idx` / `modules()` 返回 `ModuleView<'a>`（`Copy` 16 B 寄存器值）：
-     - 全仓 80% 形如 `let m = mg.module_by_identifier(&id)?; m.build_info()` 的链式调用**零改动直接编译通过**；
-     - 剩余 20% 显式写了 `&ModuleRef` 或 `&dyn Module` 参数类型的辅助函数（集中在 `rspack_ids`、`rspack_plugin_javascript`、`rspack_plugin_split_chunks`、`rspack_plugin_rsdoctor`、`rspack_binding_api/src/stats`），按 crate 逐个把形参替换为 `ModuleView<'_>`，每改完一个 crate 都能独立 `cargo check -p <crate>` 验证！
-2. **第二小步：将 `build_result` 正式剥离进 `build_results: SegmentVec<Arc<ModuleBuildResult>>`（`8 B/槽`，`2 KB/段`）**：
-   - 将构建签名切换为外部传入 `&mut ModuleBuildResult`（或构建期上下文 `BuildingModule { module: OwnedModuleSlot, build_result: UniqueArc<ModuleBuildResult> }`）；
-   - `factorize` 创建模块时 **0 `ModuleBuildResult` 分配**；`ModuleBuildCache::restore` 命中直接将缓存的 `Arc<ModuleBuildResult>` 填入 `build_results[idx]`；未命中才分配 `UniqueArc<ModuleBuildResult>` 执行 `build()` 并在 `finish()` 时 `into_arc()` 存入 `build_results[idx]`。
+   - 在 `ModuleView<'a>` 上直接实现 `DependenciesBlock`、`Diagnosable` 以及与旧 `&dyn Module` **100% 同名同签名**的固有方法（`.identifier()`、`.module_type()`、`.build_info()`、`.build_meta()`、`.get_dependencies()`、`.get_blocks()`、`.source_types()`、`.size()`、`.readable_identifier()`、`.lib_ident()`、`.name_for_condition()`、`.as_normal()`、`.downcast_plugin_ref::<T>()`）；
+   - 让 `ModuleGraph::module_by_identifier` / `module_by_idx` / `modules()` 返回 `ModuleView<'a>`：全仓 80% 链式调用零改动编译通过；剩余 20% 显式接收 `&ModuleRef` / `&dyn Module` 的函数按 crate 逐个把形参替换为 `ModuleView<'_>`（遇到跨 `async` Hook 生命周期级联传染直接按 1.2 节打 `POC-UNSAFE` 擦除绕过）。
+2. **第二小步：将 `build_result` 正式剥离进 `build_results: ConcurrentArena<ModuleIdx, Arc<ModuleBuildResult>, MODULE_SEG_LEN>`（`8 B/槽`，`2 KB/段`）**：
+   - `factorize` 创建模块时 **0 `ModuleBuildResult` 分配**；`ModuleBuildCache::restore` 命中直接将缓存的 `Arc<ModuleBuildResult>` 写入 `build_results`；未命中才分配 `UniqueArc<ModuleBuildResult>` 执行 `build()` 并在完成时 `into_arc()` 写入 `build_results`。
 
-### Step 1D：收口 `#[repr(align(64))] struct Module` + `enum ModuleKind` + `MakeArena` + N-API `ModuleBindingGuard`
+### Step 1D：收口 `#[repr(align(64))] struct Module` + `enum ModuleKind` + `OwnedArenaSlot` + 4 热点 Pass 切 CSR
 1. 将 `rspack_core` 内置的 6 种核心模块（`Normal(NormalModuleData)` inline `88 B`；`Concatenated` / `External` / `Context` / `Raw` / `SelfModule` 内部套 `Box<...>`）正式收敛为 **`#[repr(align(64))] pub struct Module`（精确 `128 B`）+ `pub enum ModuleKind`**；
-2. 为下游独立插件 crate 的 10 种模块（MF 5 种、DLL 2 种、RSC、ExtractCss、LazyCompilation）提供解耦 trait `PluginModule` 并接入 `ModuleKind::Plugin(Box<dyn PluginModule>)`，彻底删除旧 `ModuleRef(Arc<dyn Module>)`；
-3. 落地 `Arc<MakeArena>`（定址持有 `Box<RawSegment<Module>>`）+ Tokio OS 线程 `TlsCursor` + `OwnedModuleSlot`（使 `NormalModule` 构建全程 0 `Box`、0 `Arc`）；`rspack_binding_api` 侧遵循 **1.2 节准则**，在段定址不搬迁前提下可直接用轻量裸指针 `POC-UNSAFE` 快速桥接 `(Module, ModuleBuildResult)`，暂不在 PoC 期耗费工时实现完整双态 `ModuleBindingGuard`；
-4. 将 4 个最热 Seal Pass（`FlagDependencyExports`、`FlagDependencyUsage`、`CodeSplitter`、`ModuleConcatenation`）的图遍历切换至 `ModuleIdx` + `16 B ModuleMeta` + `CSR`。
+2. 为下游独立插件 crate 的 10 种模块提供 `PluginModule` 并接入 `ModuleKind::Plugin(Box<dyn PluginModule>)`，彻底删除旧 `ModuleRef(Arc<dyn Module>)`；
+3. 接通 `module_data.init_active_slot` + `OwnedArenaSlot`（使 `NormalModule` 构建全程 0 `Box`、0 `Arc`）；`rspack_binding_api` 侧遵循 **1.2 节准则**，在段定址不搬迁前提下直接用轻量裸指针 `POC-UNSAFE` 快速桥接 `(Module, ModuleBuildResult)`；
+4. 将 4 个最热 Seal Pass（`FlagDependencyExports`、`FlagDependencyUsage`、`CodeSplitter`、`ModuleConcatenation`）的图遍历切换至 `ModuleIdx` + `ConnectionIdx` + `16 B ModuleMeta` + `CSR`（其中 `CodeSplitter::get_ordered_outgoing_connections` 直接零查表扫天然源码序的 CSR `out_edges`）。
 
 ### Stage 1 提交门禁与独立 Commit
 ```bash
@@ -161,32 +184,36 @@ pnpm --dir tests/rspack-test run test:base
 pnpm run test:hot
 pnpm --dir tests/rspack-test run test -t "cacheCases"
 ```
-全部通过后**单独提交 Stage 1**（例如：`refactor(core): flatten ModuleGraph with static 128B Module enum, 16B ModuleMeta, CSR, and split build_results table`）。
+全部通过后**单独提交 Stage 1**（例如：`refactor(core): replace ModuleGraphData with unified ConcurrentArena tables, static 128B Module, and split build_results`）。
 
 ---
 
 ## 四、Stage 2：Make 阶段无锁直线并发改造（独立提交 + Bench Gate 1）
 
-详细并发设计对齐 [make-parallel-architecture.md](./make-parallel-architecture.md)：
+详细并发设计对齐 [make-parallel-architecture.md](./make-parallel-architecture.md)，并充分利用全表 `ConcurrentArena` 的跨线程对位无锁直写能力：
 
 ### 2.1 核心改造项
 1. **整文件删除 `TaskLoop` 单写者调度器**：
-   - 删除 `crates/rspack_core/src/utils/task_loop.rs` 及 `FactorizeTask / FactorizeResultTask / BuildTask / BuildResultTask / ProcessDependenciesTask` 的五段跨 `unbounded_channel` 装箱接力，收敛为单一无装箱直线 `async fn run_make_job(...)`；
+   - 删除 `crates/rspack_core/src/utils/task_loop.rs` 及五段跨 `unbounded_channel` 装箱接力，收敛为单一无装箱直线 `async fn run_make_job(...)`；
    - 子依赖统一通过 `tokio::spawn` 推入 Tokio 任务队列（不在父任务内联递归调用 `module_factory`），利用 Tokio work-stealing 将 `resolve + create_module_class + TlsCursor 占槽 + mimalloc 建段 + build` 自然打散到所有 OS 核心。
 2. **`papaya` 无锁前置去重 + 启动逻辑预留零争用建段**：
-   - 在 `create_module_class` 前先用 `NormalModule::create_identifier(&data, modifiers)` 查 `papaya::HashMap`（`FxBuildHasher`）`id_to_idx` 无锁原子认领——80–90% 重复依赖边在分配 `Module` 前当场早退，彻底删除 `ModuleBuildRegistry::claimed_modules`；
-   - `make` 启动前单线程为前 `W` 个 Tokio OS 线程逻辑预留 `reserved_seg_ids`（0 字节物理内存预分配），启动瞬间各线程凭 `tls.thread_slot` 零原子认领首段；极少数 `LazyCompilation` / `Delegated(scope)` 后置替换或 `Deferred` 边触发 `OwnedModuleSlot::drop` 同线程 LIFO 尾槽回退。
-3. **双层 `Semaphore` 限流 + 分片 `StagingShard` 无锁归并**：
-   - 纯 CPU 重算段（SWC parse / transform）受 `Semaphore(num_cpus)` 保护，进入 JS Loader / Hook `.await` 前释放 CPU 许可并受可选 TSFN 背压许可保护；
-   - 构建产出的边（`StagedEdge`）、依赖（`BoxDependency`）、`build_result: Arc<ModuleBuildResult>`、`FactorizeInfo`、`file_counter_delta` 全部写入无争用的分片 `StagingShard`。
-4. **`make` 末极薄收尾**：
-   - `active_jobs` 归零后执行 `Arc::try_unwrap(arena)`（运行时强证明零在途写指针），将全部 `Box<RawSegment<Module>>` 零拷贝转回 `Box<Segment<Module>>` 挂入 `modules.spine`；
-   - 并行填充 `build_results` 段、按新增段单遍并行投影 `16 B` `ModuleMeta`（2 万模块 316 KB `< 0.1 ms`）、并行压平写入 `connections/dependencies` 构建确定性排序的 `FrozenAdjacencyCsr`、4 路并行归并 `FileCounter`。
+   - 在 `create_module_class` 前先用 `NormalModule::create_identifier(&data, modifiers)` 查 `id_to_idx` 无锁原子认领——80–90% 重复依赖边在分配 `Module` 前当场早退，彻底删除 `ModuleBuildRegistry::claimed_modules`；
+   - `make` 启动前 `module_alloc` 与 `conn_alloc` 为前 `W` 个 Tokio OS 线程逻辑预留首段号（0 字节物理预分配），启动瞬间各线程凭 `tls.thread_slot` 零原子认领首段。
+3. **全域 `ConcurrentArena` 原地对位直写（彻底消灭 `staged_build_results` / `staged_edges` / `staged_deps` 搬运）**：
+   - **`factorize` 边落槽**：解析出目标 `ModuleIdx` 后，直接在当前线程通过 `conn_alloc`（`TlsCursor`）向 `connections` 原地写入 `32 B` `ModuleGraphConnection` 拿到 `ConnectionIdx`，并当场 `dep_to_conn.put_active(dep_id, conn_id)`（若有条件则 `dep_conditions.put_active`）；
+   - **`build` / `cache restore` 完成即落盘（L1 Cache 最热时刻）**：无论 `.await` 后唤醒在哪条 OS 线程，拿着当前任务独占的 `idx: ModuleIdx` **当场无锁对位直写**：
+     - `build_results.put_active(idx, Arc::clone(&result))`
+     - `module_metas.put_active(idx, ModuleMeta::project(&module, &result))`（**省去 `make` 末全表投影扫描**！）
+     - 遍历模块依赖直接 `dep_nodes.put_active(dep_id, ...)` 并写入 `module_nodes.put_active(idx, ...)`（`blocks` 直插 `papaya::HashMap`，`lazy_dependencies` 原子置位）；
+   - 纯 CPU 重算段（SWC parse / transform）受 `Semaphore(num_cpus)` 保护，进入 JS Loader / Hook `.await` 前释放许可；仅 `file_counter_delta` 与轻量的边索引对走线程本地/分片归集。
+4. **`make` 末微秒级冻结与确定性 CSR 构建**：
+   - `active_jobs` 归零后，主线程单次调用 **`Arc::get_mut(&mut mg.inner)`**（0 锁，运行时一次性强证明全图全部 8 张 `ConcurrentArena` 均零在途写指针，`TlsCursor` 仅持 `Weak<ModuleGraphData>` 不阻碍 `get_mut`），批量将各表 `active` 段零拷贝挂入 `frozen` 并置 `active_session_id = 0`（`< 1 µs`）；
+   - 按 `module_nodes[u].all_dependencies` 顺序并行填充 `FrozenAdjacencyCsr::out_edges`（天然源码序），按 `(original_module_id, index_in_parent)` 确定性构建 `in_edges`，初始化 `self.seal = Some(ModuleGraphSealState { ... })`，4 路并行归并 `FileCounter`。
 5. **`ModuleExecutor` 解耦与 Watch `cutout` 闭环**：
-   - 删除 `module_executor/overwrite.rs`，改为 `RepairObserver` 机制，与主图隔离独立的 `SharedModuleIndexTable`；验证 Watch `cutout` 整段 `seg_live == 0` 释放归还 `empty_segs` 及 `seg_generations` 递增。
+   - 删除 `module_executor/overwrite.rs`，改为 `RepairObserver` 机制；验证 Watch `cutout` 整段 `seg_live == 0` 时同步释放同坐标各 `ConcurrentArena` 空段归还 `empty_segs`。
 
 ### 2.2 验证、独立提交与 **Bench Gate 1（对比改造前 `baseline`）**
-1. **正确性与确定性门禁**：跑通 Stage 1 全部测试集 + `watchCases` + `loaderCases`，并校验同一生产项目连续 5 次冷构建产物字节级 100% 一致；随后**单独提交 Stage 2**（例如：`perf(core): replace make TaskLoop with lock-free parallel pipeline and MakeArena`）。
+1. **正确性与确定性门禁**：跑通 Stage 1 全部测试集 + `watchCases` + `loaderCases`，并校验同一生产项目连续 5 次冷构建产物字节级 100% 一致；随后**单独提交 Stage 2**（例如：`perf(core): replace make TaskLoop with lock-free parallel pipeline over ConcurrentArena`）。
 2. **执行第六节全套 Benchmark（归档为 `2-make-parallel`）并与 Stage 0 `baseline` 全面对比**：
    - 重点观测 `build_module_graph`、`persistent_cache_restore`、`bundle@threejs-10x-development`（`walltime`）、`10000_development-mode`、`arco-pro_development-mode`、`rome_development-mode` 的总耗时降幅与峰值 RSS 降幅。
 
@@ -194,28 +221,28 @@ pnpm --dir tests/rspack-test run test -t "cacheCases"
 
 ## 五、Stage 3：Seal 阶段全链路并行化改造（独立提交 + Bench Gate 2）
 
-详细并发设计对齐 [seal-parallel-architecture.md](./seal-parallel-architecture.md)，充分榨干 `16 B ModuleMeta (4 KB/段)` + `128 B Module (32 KB/段)` + `8 B build_results (2 KB/段)` + `FrozenAdjacencyCsr` 的只读共享与段级局部性：
+详细并发设计对齐 [seal-parallel-architecture.md](./seal-parallel-architecture.md)，充分榨干全图冻结 `ConcurrentArena` 与 `ModuleGraphSealState` 的局部性：
 
-### 3.1 第 1 层：Per-Module Seal Artifact 对齐 `ModuleIdx` + 按 `Segment(256)` 原地无锁并行写
-1. 将 `ChunkGraphModule`、`ModuleIdsArtifact`、`CgmHashArtifact`、`CodeGenerationResults`、`CgmRuntimeRequirementsArtifact`、`SideEffectsStateArtifact` 全部对齐为按 `ModuleIdx.slot_index()` 索引的扁平数组 / `SegmentVec`；
-2. 将 `CreateModuleHashes`、`SideEffectsFlag::finish_modules`、`CodeGeneration` + `process_modules_runtime_requirements` 改造为 `par_chunks_mut(256)` 原地写入各自独占的结果段，**彻底消灭所有「并行算 `Vec` → 单线程循环 `HashMap::insert` + `rehash`」的串行归并墙**；
-3. **Per-Segment Cache-Hot 流水融合**：在无 `code_generation_dependencies` 且无 `after_code_generation` JS hook 的常规模块上，同一 Rayon 任务算完 `CodeGenerationResult` 后趁 L1/L2 热缓存当场计算该模块的 `runtime_requirements`，省去一次全图冷扫与同步栅栏；
-4. **基于紧凑 `build_results` 表的 `CreateModuleAssetsPass` 提速与提前并行**：直接流式扫描 `2 KB/段` 的 `build_results` 指针表（8 个模块/Cache Line，完全不碰 `128 B` 的 `modules` 表），并与后续 Chunk 产物阶段解耦并行。
+### 3.1 第 1 层：Per-Module Seal Artifact 对齐 `ModuleIdx` + 按 `MODULE_SEG_LEN(256)` 原地无锁并行写
+1. 将 `ChunkGraphModule`、`ModuleIdsArtifact`、`CgmHashArtifact`、`CodeGenerationResults`、`CgmRuntimeRequirementsArtifact`、`SideEffectsStateArtifact` 全部对齐为按 `ModuleIdx::slot_index()` 索引的扁平数组 / `ConcurrentArena`；
+2. 将 `CreateModuleHashes`、`SideEffectsFlag::finish_modules`、`CodeGeneration` + `process_modules_runtime_requirements` 改造为 `par_chunks_mut(MODULE_SEG_LEN)` 原地写入各自独占的结果段，**彻底消灭所有「并行算 `Vec` → 单线程循环 `HashMap::insert` + `rehash`」的串行归并墙**；
+3. **Per-Segment Cache-Hot 流水融合**：在无 `code_generation_dependencies` 且无 `after_code_generation` JS hook 的常规模块上，同一 Rayon 任务算完 `CodeGenerationResult` 后趁 L1/L2 热缓存当场计算该模块的 `runtime_requirements`；
+4. **基于紧凑 `build_results` 表的 `CreateModuleAssetsPass` 提速与提前并行**：直接流式扫描 `2 KB/段` 的 `build_results` 表（8 个模块/Cache Line，完全不碰 `128 B` 的 `module_data` 表），并与后续 Chunk 产物阶段解耦并行。
 
 ### 3.2 第 2 层：核心串行图算法内部并发化 + 跨 Pass DAG 并行
 1. **`FinishModules` 内部 Pass 级 DAG 并行 + 并行 BFS**：
    - 并行执行 **`InferAsyncModulesPlugin` ∥（`FlagDependencyExportsPlugin` → `SideEffectsFlag::finish_modules`）**；
-   - `InferAsyncModulesPlugin` 扫连续 `4 KB` `ModuleMeta` 段获取 TLA 种子，沿 `CSR` 入边做层次同步并行 BFS（`AtomicModuleBitSet` 去重）；
-   - `FlagDependencyExportsPlugin` 与 `FlagDependencyUsagePlugin` 将每轮活跃 `batch` 按 `idx.seg_id()` 分桶，每个 Rayon 任务独占该段 `&mut Segment<ExportsInfoData>` **原地修改**，彻底消灭 `ExportsInfoData::clone()` 与 `std::mem::take` 搬运。
+   - `InferAsyncModulesPlugin` 扫连续 `4 KB` `module_metas` 段获取 TLA 种子，沿 `CSR` 入边做层次同步并行 BFS；
+   - `FlagDependencyExportsPlugin` 与 `FlagDependencyUsagePlugin` 将每轮活跃 `batch` 按 `idx.seg_id()` 分桶，每个 Rayon 任务独占该段 `&mut` **原地修改 `ExportsInfoData`**，彻底消灭 `ExportsInfoData::clone()` 与 `std::mem::take` 搬运。
 2. **`BuildChunkGraph`（`CodeSplitter`）并发化**：
-   - `prepare()` 按 `ModuleIdx` 扁平并行直填；`available_modules` 直接复用 `ModuleBitSet`（删除 `CodeSplitter` 自建的字符串双向哈希表）；`assign_depths` 改为 `CSR` + `Vec<AtomicU32>` 层次同步并行 BFS；互不重叠 Entry / 异步子图并发展开，`pre_order_index` 保留极薄一遍 `CSR` DFS（`< 1 ms`）严守 100% 产物确定性。
-3. **`ModuleConcatenationPlugin`（Scope Hoisting）三步并发化**：
-   - **Step A（静态资格并行预筛）**：Rayon 按 `4 KB` 段并行扫 `16 B ModuleMeta` + `CSR` 生成 `Vec<ConcatEligibility>`；
+   - `prepare()` 按 `ModuleIdx` 扁平并行直填；`available_modules` 直接复用 `ModuleBitSet`；`assign_depths` 改为 `CSR` + `Vec<AtomicU32>` 层次同步并行 BFS 直接写入 `seal.order_metas`（`12 B/槽`，0 `OverlayMap` 克隆）；互不重叠 Entry / 异步子图并发展开，`pre_order_index` 扫天然源码序的 `CSR` `out_edges`（`< 1 ms`）严守 100% 产物确定性。
+3. **`ModuleConcatenationPlugin`（Scope Hoisting）三步并发化（直接复用模块与连接双 `ConcurrentArena`）**：
+   - **Step A（静态资格并行预筛）**：Rayon 按 `4 KB` 段并行扫 `16 B module_metas` + `CSR` 生成 `Vec<ConcatEligibility>`；
    - **Step B（候选组并行探索 + 确定性选组）**：按连通分量/Chunk 并行探索候选组，统一按（组大小 + root `ModuleIdentifier`）确定性选组；
-   - **Step C（独占 Seal 段并行落盘）**：各 Rayon Worker 从 `seg_id >= make_end_seg` 领取独占 Seal 段并行写入 `ModuleKind::Concatenated`、`build_results` 与 `metas`，`reset()` 时整段 `O(1)` 丢弃。
+   - **Step C（开启 `ConcurrentArena` Seal 写会话并行落盘）**：对 `module_data / build_results / module_metas / module_nodes` 与 `connections` 开启 `is_seal` 并发写会话（`seg_id >= make_end_seg`），各 Rayon Worker 无锁并行写入 `ModuleKind::Concatenated` 与克隆出的 `ModuleGraphConnection`，完事 `freeze()`；Watch `reset()` 时 `drop_seal_segments()` + `self.seal = None` 整段 `O(1)` 丢弃。
 
 ### 3.3 验证、独立提交与 **Bench Gate 2（同时对比 Stage 2 与改造前 `baseline`）**
-1. 跑通全量 Rust / JS 测试（重点含 `hotCases`、`watchCases`、`cacheCases`、`configCases/split-chunks`、`configCases/scope-hoisting`），连续 5 次生产冷构建产物 hash 100% 一致；随后**单独提交 Stage 3**（例如：`perf(core): parallelize seal passes and graph algorithms over segmented ModuleGraph`）。
+1. 跑通全量 Rust / JS 测试（重点含 `hotCases`、`watchCases`、`cacheCases`、`configCases/split-chunks`、`configCases/scope-hoisting`），连续 5 次生产冷构建产物 hash 100% 一致；随后**单独提交 Stage 3**（例如：`perf(core): parallelize seal passes and graph algorithms over ConcurrentArena`）。
 2. **执行第六节全套 Benchmark（归档为 `3-seal-parallel`），同时对比 Stage 2（纯 Seal 并行净收益）与 Stage 0 `baseline`（全链路累计总收益）**。
 
 ---
@@ -314,8 +341,8 @@ for (const file of fs.readdirSync(baseDir).sort()) {
 | 阶段 | Git 提交边界 | 核心验证关注点 | 预期主要收益项 |
 | --- | --- | --- | --- |
 | **Stage 0** | 无代码改动 | 锁定同机 `output-0-baseline` 与 Criterion `baseline` | 建立零噪声对比锚点 |
-| **Stage 1** | **Commit 1**（可内分 `1A~1D` 4 个子提交） | 全量 Rust/JS 测试通过；静态尺寸断言 `16 B / 128 B / 8 B / 16 B` 成立；记录全部 `POC-UNSAFE` 点 | 图与模块内存大幅下降（`NormalModule` `424 B → 128 B`、消除 `Arc<dyn Module>` 与 `SourceSizeCache`、持久化缓存 `restore` 零废分配）、CSR + `16 B ModuleMeta` 局部性收益 |
-| **Stage 2** | **Commit 2** + **Bench Gate 1** | 对比 `baseline`：`build_module_graph`、`walltime`（`threejs-10x-dev`）、`ecosystem-benchmark` 各 `*_development-mode` 及 HMR | `make` 阶段多核扩展性彻底打开，消除 `TaskLoop` 单写者 channel 串行墙、`claimed_modules` 双重哈希表与 80%+ 重复依赖边模块构造 |
+| **Stage 1** | **Commit 1**（可内分 `1A~1D` 4 个子提交） | 全量 Rust/JS 测试通过；静态尺寸断言 `16 B / 128 B / 8 B / 32 B / 24 B / 16 B` 成立；记录全部 `POC-UNSAFE` 点 | 全图 `ModuleGraphData` 彻底扁平化（`NormalModule` `424 B → 128 B`、`Connection` `48 B → 32 B`、退役 `rollback/*` 与 `MGM` `OverlayMap` 全图深拷贝、缓存 `restore` 零废分配）、CSR + `16 B ModuleMeta` 局部性收益 |
+| **Stage 2** | **Commit 2** + **Bench Gate 1** | 对比 `baseline`：`build_module_graph`、`walltime`（`threejs-10x-dev`）、`ecosystem-benchmark` 各 `*_development-mode` 及 HMR | `make` 多核扩展性彻底打开，消除 `TaskLoop` 单写者串行墙、80%+ 重复依赖边模块构造，且模块/边/依赖/结果全部对位无锁直写 `ConcurrentArena` 零收尾搬运 |
 | **Stage 3** | **Commit 3** + **Bench Gate 2** | 同时对比 `Stage 2` 与 `baseline`：`walltime`（`threejs-10x-prod`）、18 个 Seal Stage 微基准、`ecosystem-benchmark` 各 `*_production-mode` | Seal 20 个 Pass 消除 `HashMap` 串行归并墙与 `ExportsInfo` 克隆搬运，Tree-shaking / `CodeSplitter` / Scope Hoisting / `CodeGen` 多核墙钟耗时全面下降 |
 
 ---
@@ -332,7 +359,7 @@ PoC 跑完 Stage 3 Bench 后，最终输出的总结报告必须固定包含以�
    | 编号 | 代码位置 (`file:line`) | 用 `unsafe` 绕过的具体问题 | PoC 依赖的物理安全前提 | 正式合入 `main` 时的 Safe 收敛方案与工作量评估 |
    | --- | --- | --- | --- | --- |
    | `U01` | 例：`rspack_binding_api/src/module.rs` | N-API `ModuleHandle` 暂用定址裸指针直指 `(Module, ModuleBuildResult)`，绕过重构双态 `ModuleBindingGuard` | `Box<Segment>` 定址永不搬迁，测试期内无插件跨 `cutout` 悬垂读 | 补齐 `ModuleBindingGuard::{Owned, ReadOnly}`（持 `Weak` + `seg_generation`） |
-   | `U02` | 例：`Async Hook / Plugin 桥接处` | 局部 `transmute` 擦除 `ModuleView<'a>` 生命周期，绕过 `'a` 向顶层 Hook Trait 级联传染 | 调用窗口内 `SegmentModuleStore` 处于冻结只读存活态 | 调整对应 Hook Trait GAT / 生命周期参数或传 `(ModuleIdx, &ModuleGraph)` |
-   | `U03` | 例：`Seal 分桶并行写` | 按 `seg_id` 分桶后用 `SyncPtr` 原地并行 `&mut` 写，绕过手写安全借用分割迭代器 | 分桶算法严格保证每个 `seg_id` 仅分配给唯一 Rayon 任务 | 在 `SegmentVec<T>` 上封装 30 行安全的 `par_visit_buckets_mut` API |
+   | `U02` | 例：`Async Hook / Plugin 桥接处` | 局部 `transmute` 擦除 `ModuleView<'a>` 生命周期，绕过 `'a` 向顶层 Hook Trait 级联传染 | 调用窗口内 `ModuleGraphData` 处于冻结只读存活态 | 调整对应 Hook Trait GAT / 生命周期参数或传 `(ModuleIdx, &ModuleGraph)` |
+   | `U03` | 例：`Seal 分桶并行写` | 按 `seg_id` 分桶后用 `SyncPtr` 原地并行 `&mut` 写，绕过手写安全借用分割迭代器 | 分桶算法严格保证每个 `seg_id` 仅分配给唯一 Rayon 任务 | 在 `ConcurrentArena` 上封装 30 行安全的 `par_visit_buckets_mut` API |
 
 3. **架构收益归因与正式排期建议**：明确哪些改动贡献了最大收益（可立即拆独立小 PR 先上 `main`），哪些 `POC-UNSAFE` 收敛成本最低/最高。
