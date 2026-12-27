@@ -1,15 +1,14 @@
-# 去 Webpack 硬隔离的流式流水线架构设计
+# 三期规划（目标 Rspack 4.0）：拆除阶段硬隔离的全流式流水线架构
 
-> 本文档探讨：**假设未来不再兼容 Webpack 的全图/全量资产阶段钩子，彻底拆除阶段间的人为硬隔离，打包器在理论与工程上能做到何种程度的流水线并行化（Streaming / Pipelining）**。
+> **阶段定位（Phase 3 / Rspack 4.0）**：本文档为一期（`ModuleGraphData` 全图 `ConcurrentArena` 重构 + Make/Seal 并发化）与二期（`Dependency` `64 B` 静态读缓存去全局 ID + `ChunkGraph / BlockIdx` 扁平化）完成后的**三期架构规划，目标版本 Rspack 4.0**。
 >
-> 关于拆除这些硬屏障具体需要删除哪些公开 Hook / 非 Hook API 及流式插件替代模型，详见独立文档：[streaming-pipeline-api-removals.md](./streaming-pipeline-api-removals.md)。
+> 在 Rspack 4.0 中，预计通过大版本 Breaking Change **主动裁撤一批锁死全局同步栅栏的遗留阶段 Hooks**，并将头号串行与内存屏障 **`compilation.hooks.processAssets` 改造为类似 Webpack/Rspack Minimizer Plugin 的高级通用单资产后处理接口**（完整裁撤清单与通用后处理接口设计见 **[streaming-pipeline-api-removals.md](./streaming-pipeline-api-removals.md)**），从而彻底拆除阶段硬隔离，实现端到端流式编译链接管线。
 >
 > 配套文档：
-> - 终态核心数据结构（全图 `ConcurrentArena` 重塑 `ModuleGraphData`）：[module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md)
-> - Make 阶段并发架构：[make-parallel-architecture.md](./make-parallel-architecture.md)
-> - Seal 阶段并发架构（兼容 Webpack）：[seal-parallel-architecture.md](./seal-parallel-architecture.md)
-> - 公开 API 裁撤清单与流式替代模型：[streaming-pipeline-api-removals.md](./streaming-pipeline-api-removals.md)
-> - 大重构 PoC 执行与评测方案：[module-static-enum-poc-plan.md](./module-static-enum-poc-plan.md)
+> - 一期核心数据结构：[module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md) 与 PoC 手册 [module-static-enum-poc-plan.md](./module-static-enum-poc-plan.md)
+> - 一期 Make / Seal 并发架构：[make-parallel-architecture.md](./make-parallel-architecture.md)、[seal-parallel-architecture.md](./seal-parallel-architecture.md)
+> - 二期 `Dependency` 与 `ChunkGraph` 扁平化规划：[dependency-arena-phase2-plan.md](./dependency-arena-phase2-plan.md)
+> - 三期（Rspack 4.0）Hooks 裁撤清单与类 Minimizer 通用后处理接口：[streaming-pipeline-api-removals.md](./streaming-pipeline-api-removals.md)
 
 ---
 
@@ -38,7 +37,7 @@
 ```text
 Wave 1: 流式 Make ∥ 自底向上分析 ∥ 投机式可重定位预代码生成 (.o)
   [Resolve + Read + SWC Parse/Transform]
-    ├── 1. 单模块立即产出可重定位模块对象 (.o)：
+    ├── 1. 单模块立即产出可重定位模块对象 (.o) + 触发声明式 ModuleMapReduce.map（结果随模块进持久化缓存，Worker 本地 combine 去重）：
     │      预打印 JS 字节流 + 紧凑重定位表（import/export 绑定槽位、dead-range 字节区间、runtime 位图）
     │      + 预编码 VLQ SourceMap 片段 + 路径哈希预分配的确定性 Module ID
     └── 2. 每模块维护 pending_deps: AtomicU32（叶 → 根拓扑反向流式唤醒）：
@@ -58,16 +57,16 @@ Wave 2: Per-Chunk 端到端流式管线（算完即写盘、写完即释放内�
   Chunk C 分组确定
     ─▶ Link / Patch .o 重定位槽位 + Scope Hoisting 拼接（数据热在 L2/L3 Cache）
     ─▶ 归约本 Chunk RuntimeRequirements
-    ─▶ 立即 Minify + 拼接 SourceMap（其他 Chunk 仍在 Link 时已开始压缩）
-    ─▶ 对最终压缩字节单遍计算真实 ContentHash（+ 可选 SRI 摘要）
+    ─▶ 流式经过类 Minimizer 通用单资产后处理链（AssetPostProcessor：Banner / SWC & LightningCSS Minify / 自定义混淆 / Gzip 等，内置持久化缓存与多核 Worker 池，其他 Chunk 仍在 Link 时已开始后处理）
+    ─▶ 对最终后处理字节单遍计算真实 ContentHash（+ 触发 AssetMapReduce.map 提取百字节级轻量摘要）
        （彻底消除 Webpack 先算假 hash 再由 RealContentHashPlugin 二次重算）
-    ─▶ 异步直写磁盘并立即 drop 释放本 Chunk 全部源码/SourceMap 缓冲（峰值 RSS 断崖下降）
+    ─▶ 异步直写磁盘（含 `.LICENSE.txt` / `.gz` / `.map` 等伴随资产）并立即 drop 释放本 Chunk 全部源码/SourceMap 缓冲（峰值 RSS 断崖下降）
     ─▶ 产出 ~200 B 轻量 ChunkEmitRecord 写入 BuildManifest，并唤醒依赖它的 Entry/Runtime Chunk
                     │
                     ▼   仅 Entry/Runtime Chunk 末尾等待几百字节异步 Chunk Hash 表
 Finalize:
-  - Entry / Runtime Chunk 填入异步 chunk_id → contenthash 映射表，走同一条 Minify → Hash → 写盘路径
-  - finalizeBundle(BuildManifest)（< 1 ms 生成 index.html / asset-manifest.json 等元数据产物）
+  - Entry / Runtime Chunk 填入异步 chunk_id → contenthash 映射表，走同一条后处理 → Hash → 写盘路径
+  - 并行归约输出 ModuleMapReduce / AssetMapReduce 的独立聚合资产与诊断，并触发 finalizeBundle(BuildManifest)（< 1 ms 生成 index.html / asset-manifest.json）
 ```
 
 ---
@@ -88,6 +87,10 @@ Finalize:
 
 ---
 
-## 四、前置代价与 API 裁撤边界
+## 四、Rspack 4.0 API 演进与 `processAssets` 替代边界
 
-打通上述 3 道核心屏障（Make ∥ 自底向上分析、Codegen 前移 `.o`、Per-Chunk 流式写盘释放）要求放弃 Webpack 的全局静止点 Hook（如 `finishModules` / `seal` / `processAssets` / `shouldEmit` / `emit`）以及全量内存资产与 `[fullhash]` 语义，转而提供单模块 / 声明式分组 / 单 Chunk / `BuildManifest` 四类流式扩展点。完整源码级裁撤清单见：[streaming-pipeline-api-removals.md](./streaming-pipeline-api-removals.md)。
+在 Rspack 4.0 中打通上述 3 道核心屏障（Make ∥ 自底向上分析、Codegen 前移 `.o`、Per-Chunk 流式后处理与写盘即释放），核心动作是：
+1. **删除锁死全局静止点的阶段 Hooks**（如 `finishModules` / `seal` / `optimizeTree` / `processAssets` 16 个全局 Stage / `shouldEmit` / `emit`）及 `[fullhash]`、全量内存常驻 `compilation.assets` 等耦合语义；
+2. **用「类似 Minimizer Webpack Plugin 的高级通用单资产后处理接口」取代 `processAssets`**（声明式 `test/include/exclude` Rust 前置过滤 + 单资产隔离变换与伴随产物输出 + 框架托管多核 Worker Pool 与持久化缓存），并用末尾轻量只读 `BuildManifest` 承接 HTML / Manifest 等聚合元数据生成。
+
+完整裁撤清单与通用后处理接口规范详见：[streaming-pipeline-api-removals.md](./streaming-pipeline-api-removals.md)。

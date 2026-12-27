@@ -1,27 +1,42 @@
-# Rspack ModuleGraph 扁平化与全阶段并发改造总执行方案
+# Rspack ModuleGraph 扁平化与全阶段并发改造总规划（一期 → 二期 → 三期 Rspack 4.0）
 
-> 本文档为系列改造方案的**总入口、分步实施计划（Step 1–5）与 Benchmark 评测规范**。各子系统的详细架构与数据结构设计已拆分为 7 份独立文档，便于独立评审与演进：
+> 本文档为系列改造方案的**总导航入口与一、二、三期演进路线图**。各阶段与子系统的详细设计已拆分为独立文档，按兼容性与演进深度清晰划分为**三期**：
 >
-> 0. **三项前置可独立合入 `main` 的 `NormalModule` 瘦身优化（`424 B → 128 B`，整 2 条 Cache Line，单段 32 KB）**：
->    - **`ResolvedModuleEffect` 规则级去重合并（`-96 B`）**：[normal-module-slim-plan.md](./normal-module-slim-plan.md) — 将 104 B 的只读 `module_type` + `effect_indices` + `loaders` + `loader_metadata` + `extract_source_map` 5 合 1 为规则级去重的 8 B `Arc<ResolvedModuleEffect>`（内部保留 `effect_indices` 兼容 PR #17059 portable cache），消除每模块 3 次 `FxDashMap` 选项查表、`run_loaders` 每次构建的 2 次堆克隆及重复 `resolve_loader` 解析。
->    - **`[AtomicU32; 2]` 双槽体积缓存 + `OnceBox<NormalModuleExtra>` 扩展冷槽 + 彻底移除 `SourceSizeCache`（`NormalModule` `-160 B`、`ConcatenatedModule` `-120 B`）**：[normal-module-once-box-plan.md](./normal-module-once-box-plan.md) — 将 `NormalModule` 的 `cached_source_sizes`（128 B）+ `asset_filename_override`（40 B）+ 废弃 `debug_id`（8 B）收敛为 `cached_source_sizes: [AtomicU32; 2]` + `extra: OnceBox<NormalModuleExtra>`（共 16 B），同时将唯一另一处使用 `SourceSizeCache` 的 `ConcatenatedModule` 改为构造期预算 `cached_size: f64`（8 B），整文件删除 `source_size_cache.rs`。
->    - **8 B 字符串瘦指针化（`-40 B`）**：`pub type ModuleLayer = Atom;`（`Option<Atom>` `24 B → 8 B`）+ `raw_request: Atom`（`16 B → 8 B` 去重）+ `request / user_request: Option<ThinStr>`（基于现成 `triomphe::ThinArc<(), u8>`，`16 B → 8 B` 非驻留随模块释放），使 `Option<NormalModule>` 严丝合缝卡进 **`128 B`（2 条 Cache Line，单段 `32 KB`）**。
-> 1. **核心数据结构与内存布局**：[module-graph-data-structures.md](./module-graph-data-structures.md)
->    - 位打包 `ModuleIdx(NonZeroU32)`（高 12 位：`is_seal` 1b + `module_kind` 2b + `has_layer` 1b + `hot_type` 3b + `reserved` 5b 紧邻 `seg_id`，白嫖 `Option<ModuleIdx> == 4 B`；低 20 位：`seg_id` 12b + `offset` 8b）、`StealCell` 分段 `SegmentVec<T>`（冻结态 0 `unsafe`）、**去 `enum` 三纯表 `SegmentModuleStore`**（`metas: SegmentVec<ModuleMeta>` `16 B/槽` `4 KB/段` + `normal_modules: SegmentVec<NormalModule>` `128 B/槽` `32 KB/段` + 稀疏 `other_modules: SegmentVec<ModuleRef>` `8 B/槽` `2 KB/段`）、`Arc<ConcurrentArena>`（直接持 `RawSegment<NormalModule>`）+ Tokio OS 线程 `TlsCursor` + `OwnedNormalSlot`（0 `Box`/0 `Arc`/无 `enum`）、双态 N-API 安全 Guard、冻结态双向 CSR 与高频伴随 Artifact 扁平化。
-> 2. **Make 阶段并发架构**：[make-parallel-architecture.md](./make-parallel-architecture.md)
->    - 彻底删除 `TaskLoop` 调度器、`module_factory` 统一 `tokio::spawn` 入队借 work-steal 在目标 OS 线程完成分配、按 Tokio OS 线程数的 TLS 游标 + `ConcurrentArena` + `OwnedNormalSlot` 跨线程直读直写、`papaya::HashMap` + `FxBuildHasher` 无锁 `id_to_idx` + 前置 `create_id` 去重 + 双层限流、解耦 `ModuleExecutor`（`RepairObserver`）与 Watch `cutout` 闭环。
-> 3. **Seal 阶段并发架构（兼容 Webpack）**：[seal-parallel-architecture.md](./seal-parallel-architecture.md)
->    - 4 大阶段 20 个 Pass 串行墙剖析、按 `Segment(256)` 原地无锁并行写、图算法内部并发、跨 Pass DAG 并发与 Per-Segment 融合、确定性与 JS Hook 边界。
-> 4. **去 Webpack 硬隔离的流式流水线架构**：[streaming-pipeline-architecture.md](./streaming-pipeline-architecture.md)
->    - 数学不可消除的 2 个闭世界同步核、Wave 1（Make ∥ 自底向上分析 ∥ `.o` 重定位预生成）→ Sync Core → Wave 2（Per-Chunk 流式 Link/Minify/ContentHash/写盘即释放）与 Dev 全流式模式。
-> 5. **拆除硬屏障的公开 API 裁撤清单与流式替代模型**：[streaming-pipeline-api-removals.md](./streaming-pipeline-api-removals.md)
->    - 按 3 道硬屏障逐项列出的必须删除 Hook 与非 Hook API/配置语义（含源码落点），以及 `resolveId`/`transform`/`renderChunk`/`finalizeBundle(BuildManifest)` 流式插件替代模型。
-> 6. **终态彻底重构方案（通用 `ArenaIdx<T>` + 二合一 `ConcurrentArena` 全面重塑 `ModuleGraphData` + 静态 `struct Module` + `build_results` 独立表）**：[module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md)
->    - 取消 `SegmentModuleStore` 并整目录退役 `module_graph/rollback/*`：以 `ArenaIdx<T>`（`Option == 4 B`）与二合一 `ConcurrentArena<I, T, const SEG_LEN: usize>` 统一承载模块域（`module_metas` `16 B` + `module_data` `128 B` + `build_results` `8 B` + `module_nodes`）、连接域（`connections` `32 B`）、依赖域（`dep_nodes` `24 B` + `dep_to_conn` `4 B` + `dep_conditions` `16 B`）及单一 `Option<ModuleGraphSealState>` 瞬态层，并与旧过渡方案做完整内存布局对比。
->    - **对应大重构 PoC 分步执行与双基准（`~/projects/rspack-ecosystem-benchmark` + 仓内 CI Benchmark）评测方案**：[module-static-enum-poc-plan.md](./module-static-enum-poc-plan.md)（按「数据结构独立提交 → Make 并发改造 + Bench → Seal 并行改造 + Bench」三阶段推进，含 `POC-UNSAFE` 快速绕过与结论登记规范）。
-> 7. **二期演进规划（主线 A：`Dependency` `64 B` 静态读缓存去全局 ID；主线 B：`ChunkGraph / ChunkIdx / BlockIdx` 全量扁平化）**：[dependency-arena-phase2-plan.md](./dependency-arena-phase2-plan.md)
->    - **主线 A**：不拆解 77 个 `Dependency` 结构体，缓存内改用模块局部 `LocalDepIdx(0..K)`（消除百万次全局 `SeqCst` 原子争用与 `Meta::max_dependency_id`），入图/`cache restore` 时批量连续分配 `DependencyIdx` 并投影 `64 B` 单缓存行静态读缓存 `DependencyNode`。
->    - **主线 B**：`ChunkUkey / ChunkGroupUkey` 改为编译内稠密 `ChunkIdx / ChunkGroupIdx`（拍平 6 张核心 `FxHashMap` 并解锁 `ChunkBitSet`）；`ChunkGraph` 双端切入 `ModuleIdx` 数组 + 双态 `ChunkModuleSet (SmallVec / ModuleBitSet)` + 冻结 `ordered_modules`；合并消除 `ChunkGroup` 上 `2 × G` 张 `IdentifierMap`；`AsyncDependenciesBlock` 切入 `BlockIdx` 根治 Watch 行列号 `Ustr` 泄漏。
+> ### 前置独立小 PR（可随时先行单独合入 `main`，`NormalModule` `424 B → 128 B`）
+> - **`ResolvedModuleEffect` 规则级去重合并（`-96 B`）**：[normal-module-slim-plan.md](./normal-module-slim-plan.md) — 将 104 B 的只读 `module_type` + `effect_indices` + `loaders` + `loader_metadata` + `extract_source_map` 5 合 1 为规则级去重的 8 B `Arc<ResolvedModuleEffect>`（内部保留 `effect_indices` 兼容 PR #17059 portable cache），消除每模块 3 次 `FxDashMap` 选项查表、`run_loaders` 每次构建的 2 次堆克隆及重复 `resolve_loader` 解析。
+> - **`[AtomicU32; 2]` 双槽体积缓存 + `OnceBox<NormalModuleExtra>` 扩展冷槽 + 彻底移除 `SourceSizeCache`（`NormalModule` `-160 B`、`ConcatenatedModule` `-120 B`）**：[normal-module-once-box-plan.md](./normal-module-once-box-plan.md) — 将 `NormalModule` 的 `cached_source_sizes`（128 B）+ `asset_filename_override`（40 B）+ 废弃 `debug_id`（8 B）收敛为 `cached_source_sizes: [AtomicU32; 2]` + `extra: OnceBox<NormalModuleExtra>`（共 16 B），同时将 `ConcatenatedModule` 改为构造期预算 `cached_size: f64`（8 B），整文件删除 `source_size_cache.rs`。
+> - **8 B 字符串瘦指针化（`-40 B`）**：`pub type ModuleLayer = Atom;`（`24 B → 8 B`）+ `raw_request: Atom`（`16 B → 8 B`）+ `request / user_request: Option<ThinStr>`（`16 B → 8 B`），使 `Option<NormalModule>` / `Option<Module>` 严丝合缝卡进 **`128 B`（2 条 Cache Line，单段 `32 KB`）**。
+>
+> ---
+>
+> ### 一期规划（Phase 1，保持对外公开 Hook 兼容）：全图 `ConcurrentArena` 重塑 `ModuleGraphData` + Make / Seal 并发化
+> 1. **终态核心数据结构（通用 `ArenaIdx<T>` + 二合一 `ConcurrentArena` 全面重塑 `ModuleGraphData` + 静态 `struct Module` + `build_results` 独立表）**：[module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md)
+>    - 取消 `SegmentModuleStore` 并整目录退役 `module_graph/rollback/*`：以 `ArenaIdx<T>`（`Option == 4 B`）、`ModuleGraph { inner: Arc<ModuleGraphData> }`、持 `Weak<ModuleGraphData>` 的多域 `TlsCursor` 与全图 8 张 `ConcurrentArena` 统一承载模块域、连接域、依赖域及单一 `Option<ModuleGraphSealState>` 瞬态层，并详细剖析 `mimalloc v3` `alloc_zeroed` 与单次 `mmap(MAP_NORESERVE)` 平坦虚拟内存后端。（早期无 `enum` 三表过渡方案存档对照见 [module-graph-data-structures.md](./module-graph-data-structures.md)。）
+> 2. **一期大重构 PoC 分步执行与双基准评测手册**：[module-static-enum-poc-plan.md](./module-static-enum-poc-plan.md)
+>    - 按「Stage 0 基线 → Stage 1 数据结构独立提交 → Stage 2 Make 并发 + Bench → Stage 3 Seal 并行 + Bench → Stage 4 平坦虚拟内存 `mmap` A/B 实验」推进，统一对比 `~/projects/rspack-ecosystem-benchmark` 与仓内 CI Benchmark，含 `POC-UNSAFE` 快速绕过与结论登记规范。
+> 3. **Make 阶段并发架构**：[make-parallel-architecture.md](./make-parallel-architecture.md)
+>    - 彻底删除 `TaskLoop` 单写者调度器、`module_factory` 统一 `tokio::spawn` 借 work-stealing 分发、多域 `TlsCursor(Weak<ModuleGraphData>)` + 跨 `.await` 热缓存对位直写全图各 Arena、`papaya::HashMap` 无锁前置去重、阶段末单次 `Arc::get_mut` 零锁冻结。
+> 4. **Seal 阶段并发架构（兼容 Webpack 生命周期）**：[seal-parallel-architecture.md](./seal-parallel-architecture.md)
+>    - 4 大阶段 20 个 Pass 串行墙剖析、按 `MODULE_SEG_LEN(256)` 原地无锁并行写、图算法内部并发（天然源码序 CSR / Scope Hoisting 复用 `TlsCursor` 并行写 `is_seal` 段）、跨 Pass DAG 并发与 Per-Segment Cache-Hot 融合。
+>
+> ---
+>
+> ### 二期规划（Phase 2，保持对外公开 Hook 兼容）：`Dependency` 静态读缓存去全局 ID + `ChunkGraph / BlockIdx` 扁平化
+> 5. **二期演进规划（主线 A + 主线 B）**：[dependency-arena-phase2-plan.md](./dependency-arena-phase2-plan.md)
+>    - **主线 A（`Dependency`）**：保留 `Arc<dyn Dependency>`（零拆解 77 个依赖结构体），缓存内改用模块局部 `LocalDepIdx(0..K)`（彻底消除 SWC 解析期百万次全局 `SeqCst` 原子争用与 `Meta::max_dependency_id`），入图/`cache restore` 时批量连续分配 `DependencyIdx` 并投影 `64 B` 单缓存行静态读缓存 `DependencyNode`。
+>    - **主线 B（`ChunkGraph / ChunkIdx / BlockIdx`）**：`ChunkUkey / ChunkGroupUkey` 改为编译内 `0..C` 稠密 `ChunkIdx / ChunkGroupIdx`（拍平 6 张核心 `FxHashMap` 并解锁 `ChunkBitSet`）；`ChunkGraph` 双端切入 `ModuleIdx` 数组 + 双态 `ChunkModuleSet (SmallVec / ModuleBitSet)` + 冻结 `ordered_modules`；合并消除 `ChunkGroup` 上 `2 × G` 张 `IdentifierMap`；`AsyncDependenciesBlock` 切入 `BlockIdx` 根治动态 `import()` 行列号 `Ustr` 泄漏。
+>
+> ---
+>
+> ### 三期规划（Phase 3，目标 **Rspack 4.0**）：拆除阶段硬隔离、裁撤阻塞型 Hooks 与升级类 Minimizer 通用后处理接口
+> 6. **三期（Rspack 4.0）全流式流水线架构**：[streaming-pipeline-architecture.md](./streaming-pipeline-architecture.md)
+>    - 借助大版本 Breaking Change 拆除人为阶段硬隔离，收敛为仅含 2 个极薄纯整数闭世界同步核的三波流管线：Wave 1（Make ∥ 自底向上分析 ∥ `.o` 可重定位预生成）→ Sync Core（~5–15 ms）→ Wave 2（Per-Chunk 流式 Link → 类 Minimizer 单资产后处理链 → 单遍真实 ContentHash → 异步写盘即释放内存）。
+> 7. **三期（Rspack 4.0）Hooks 裁撤清单与类 Minimizer 通用后处理接口设计**：[streaming-pipeline-api-removals.md](./streaming-pipeline-api-removals.md)
+>    - 按 3 道硬屏障逐项列出预计在 Rspack 4.0 删除的全局静止点 Hooks（如 `finishModules` / `seal` / `optimizeTree` / `processAssets` 16 个全局 Stage / `shouldEmit` / `emit`）与全量内存资产/`[fullhash]` 耦合 API；
+>    - **重点定义取代 `processAssets` 与全图命令式 Hook 的三层并发插件扩展原语**：
+     1. **`1 → 1` 类 Minimizer 单资产后处理接口 `AssetPostProcessor`**（声明式 `test/include/exclude` Rust 前置过滤 + 单资产纯变换与 `companionAssets` 伴随文件 + 框架托管多核 Worker Pool 与 `(optionsHash, inputHash)` 持久化缓存）；
+     2. **`N → K` 类 Hadoop MapReduce 并发归约原语 `ModuleMapReduce` / `AssetMapReduce`**（Worker 本地 `combine` 预去重 + Rust `Shuffle` 强制确定性排序 + 模块级持久化缓存 `O(Δ)` 增量归约 + 资产提取摘要后原大 buffer 立即写盘 `drop`）；
+     3. **零 Map 轻量只读 `finalizeBundle(manifest: BuildManifest)`**（承接 HTML / Manifest 生成）。
 
 ---
 
