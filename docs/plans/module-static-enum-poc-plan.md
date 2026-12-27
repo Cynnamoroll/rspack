@@ -2,11 +2,12 @@
 
 > 本文档是按 **[module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md)（通用 `ArenaIdx<T>` + 二合一 `ConcurrentArena<I, T, SEG_LEN>` 全面重塑 `ModuleGraphData`：`16 B ModuleMeta` + `128 B #[repr(align(64))] struct Module` + `8 B build_results` + `32 B Connection` + `24 B DependencyNode` + `ModuleGraphSealState` + `ModuleView<'a>`）** 落地的**完整大重构 PoC 执行手册**。
 >
-> 核心执行节奏严格分为 **3 大独立提交阶段 + 2 道全量 Benchmark 对比关卡**（以改造前基线为锚点）：
+> 核心执行节奏严格分为 **3 大必选提交阶段 + 1 个可选虚拟内存后端 A/B 实验阶段 + 3 道全量 Benchmark 对比关卡**（以改造前基线为锚点）：
 > 1. **Stage 0（基线锁定）**：在改动前统一采集 `~/projects/rspack-ecosystem-benchmark` 与仓内 CI Benchmark（`walltime` + `benches` + 内存快照）的 `baseline`；
-> 2. **Stage 1（数据结构彻底重构，独立提交）**：扩展 `rspack_allocative` 支持具名常量泛型容器，落地 `ArenaIdx<T>` + `IdxAllocator` + 二合一 `ConcurrentArena`，取消 `SegmentModuleStore` 并退役 `module_graph/rollback/*`，整体重塑 `ModuleGraphData` 与 `ModuleGraphSealState`，通过 `16 B ModuleView<'a>` 中间兼容态分步平滑迁移全仓调用点，全量测试通过后**单独提交**；
+> 2. **Stage 1（数据结构彻底重构，独立提交）**：扩展 `rspack_allocative` 支持具名常量泛型容器，落地 `ArenaIdx<T>` + `IdxAllocator` + 二合一 `ConcurrentArena`（基于 `mimalloc` `alloc_zeroed` 延迟物理页提交），取消 `SegmentModuleStore` 并退役 `module_graph/rollback/*`，整体重塑 `ModuleGraphData` 与 `ModuleGraphSealState`，通过 `16 B ModuleView<'a>` 中间兼容态分步平滑迁移全仓调用点，全量测试通过后**单独提交**；
 > 3. **Stage 2（Make 阶段无锁直线并发改造，独立提交 + Bench Gate 1）**：彻底删除 `TaskLoop` 单写者调度器，切入 `tokio::spawn` work-stealing 直线流水线 + `papaya` 无锁前置去重 + 各域 `ConcurrentArena` 原地对位无锁直写（消灭 `staged_edges` / `staged_build_results` / 收尾 `ModuleMeta` 扫描投影），**单独提交后跑全套 Bench 对比改造前 `baseline`**；
-> 4. **Stage 3（Seal 阶段全链路并行化改造，独立提交 + Bench Gate 2）**：落地 Per-Segment 原地无锁并行写、并行图算法（BFS / 分桶 `ExportsInfo` / 基于 `ConcurrentArena` `is_seal` 段的三步并发 Scope Hoisting）与跨 Pass DAG / Cache-Hot 融合，**单独提交后跑全套 Bench 同时对比 Stage 2 与改造前 `baseline`**。
+> 4. **Stage 3（Seal 阶段全链路并行化改造，独立提交 + Bench Gate 2）**：落地 Per-Segment 原地无锁并行写、并行图算法（BFS / 分桶 `ExportsInfo` / 基于 `ConcurrentArena` `is_seal` 段的三步并发 Scope Hoisting）与跨 Pass DAG / Cache-Hot 融合，**单独提交后跑全套 Bench 同时对比 Stage 2 与改造前 `baseline`**；
+> 5. **Stage 4（底层分配后端 A/B 实验，独立提交 + Bench Gate 3）**：在 `ConcurrentArena` 封装层内部切换「单次 `mmap(MAP_NORESERVE)` 连续平坦虚拟内存后端（砍掉 `frozen[4096]` 二级段表跳转 + 100% OS 页对齐 + 虚拟块复用池）」，**实测对比 Stage 3 `mimalloc` 分段后端的真实墙钟与 RSS 差异**，用数据决策最终后端。
 
 ---
 
@@ -143,7 +144,8 @@ cp -r output output-0-baseline
 ### Step 1B：`ArenaIdx<T>` + `ConcurrentArena` + 整体重塑 `ModuleGraphData`（退役 `rollback/*`）
 1. **扩展 `rspack_allocative` 并落地通用并发分段原语**：
    - 在 `crates/rspack_allocative` 补齐 `OnceBox` 与 const 泛型容器 `Allocative` 支持（保持全仓直接使用 `MODULE_SEG_LEN`、`CONNECTION_SEG_LEN`、`DEP_SEG_LEN`、`ARENA_MAX_SEGS` 具名常量）；
-   - 新增 `crates/rspack_core/src/module_graph/arena_idx.rs`（`ArenaItem`、`ArenaIdx<T>`、`ModuleIdx`、`ConnectionIdx`）与 `concurrent_arena.rs`（`IdxAllocator`、持 `Weak<ModuleGraphData>` + 双会话槽 `[SessionCursor; 2]` 的统一多域 `TlsCursor`、`Segment`、`RawSegment`、无冗余内层 `Arc` 的 `ConcurrentArena`、持 `Arc<ModuleGraphData>` 的 `OwnedArenaSlot`、`ConcurrentBitSet`、`ModuleBitSet`），并将外层 `ModuleGraph` 改为 `pub struct ModuleGraph { inner: Arc<ModuleGraphData> }`。
+   - 新增 `crates/rspack_core/src/module_graph/arena_idx.rs`（`ArenaItem`、`ArenaIdx<T>`、`ModuleIdx`、`ConnectionIdx`）与 `concurrent_arena.rs`（`IdxAllocator`、持 `Weak<ModuleGraphData>` + 双会话槽 `[SessionCursor; 2]` 的统一多域 `TlsCursor`、`Segment`、`RawSegment`、无冗余内层 `Arc` 的 `ConcurrentArena`、持 `Arc<ModuleGraphData>` 的 `OwnedArenaSlot`、`ConcurrentBitSet`、`ModuleBitSet`），并将外层 `ModuleGraph` 改为 `pub struct ModuleGraph { inner: Arc<ModuleGraphData> }`；
+   - **`mimalloc v3` 物理页与对齐硬约束**：建段一律使用 **`alloc_zeroed`（`Box::new_zeroed`）**（借全表 `Option<T>` 的全 `0` niche 让 `mimalloc` `memid.initially_zero` 直接跳过 `memset`，使未写满尾段的未触碰 OS 页保持 0 物理 RSS），且**严禁给 `Segment` 加 `#[repr(align(4096))]`**（避免触发 `mimalloc` `align > 1024 B` 的 `size + align - 1` 过度分配浪费，保持 `<= 64 B / 128 B` 自然命中 `page + 128 B` Cache Line 对齐快路径）。
 2. **整体替换 `ModuleGraphData`（无 `SegmentModuleStore`，整目录删除 `module_graph/rollback/*`）**：
    - **模块域**：`id_to_idx`（`papaya::HashMap` + `FxBuildHasher`）、`module_alloc`、`module_metas`（`16 B/槽`）、`module_data`、`build_results`、`module_nodes`（拆出纯 Make 拓扑核 `issuer: ModuleIssuerIdx` + `all_dependencies: Box<[DependencyId]>` + `CompactConnectionSet`，0 `OverlayMap`）；
    - **连接域**：`conn_alloc` + `connections: ConcurrentArena<ConnectionIdx, ModuleGraphConnection, CONNECTION_SEG_LEN>`（4 个模块字段全换 `ModuleIdx`，压至 **`32 B/槽`**）；
@@ -247,6 +249,19 @@ pnpm --dir tests/rspack-test run test -t "cacheCases"
 
 ---
 
+## 五（附）、Stage 4：绕过 `mimalloc` 的单块连续 `mmap` 平坦虚拟内存后端 A/B 实验（独立提交 + Bench Gate 3）
+
+由于 `ConcurrentArena<I, T, SEG_LEN>` 已将底层物理存储完全隔离在模块内部，在 Stage 3 完成后，仅用 ~150 行代码在 Unix（Linux / macOS）上实现 **`VirtualFlatBackend` A/B 对比实验**（详细原理与跨平台边界见 [module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md#23-底层分配器行为剖析mimalloc-v3-对齐规律-vs-单次-mmap--virtualalloc-平坦虚拟内存后端)）：
+
+1. **实验改动内容（业务代码 0 行改动，仅替换 `ConcurrentArena` 内部后端）**：
+   - **禁止每段单独调 `mmap`**（会引发内核锁与 TLB Shootdown 退化）；改为每张 `ConcurrentArena` 初始化时**仅调 1 次 `mmap(NULL, ARENA_MAX_SEGS * SEG_LEN * size_of::<Option<T>>(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)`** 预留连续虚拟地址空间（OS 按需缺页给物理页，初始 RSS 为 0）；
+   - **消除二级段目录**：删去 `frozen[4096]` 与 `active[4096]` 两层指针表，`get(idx)` / `put_active(idx, val)` 直接降维成单指令基址偏移 `base_ptr.add(idx.slot_index())`，且 100% 严格对齐 OS 4 KB / 16 KB / 2 MB THP 物理页；
+   - **加进程级轻量虚拟块回收栈**：`ModuleGraph` drop 时不调 `munmap`（规避 `ModuleExecutor` 与多实例测试的跨核 TLB Shootdown），仅对高水位内活跃段析构元素并重置清零（Linux `madvise(MADV_DONTNEED)`，macOS 按 16 KB 对齐 `mmap(MAP_FIXED)` 重置匿名零页）后压入全局空闲池复用。
+2. **单独提交并执行 Bench Gate 3（`STAGE_TAG="4-virtual-mmap"`，以 `3-seal-parallel` 为直接对比基线）**：
+   - **决策准则**：若端到端 `walltime` / `ecosystem-benchmark` 较 Stage 3 再快 **`>= 1.5% ~ 2%`**（或峰值 RSS 显著更优），则在正式化阶段补齐 Windows `VirtualAlloc(MEM_RESERVE + 按 64 KB MEM_COMMIT)` 与 `wasm32` 回退；若差距 **`< 0.5%`**，正式方案直接保留零平台维护成本的 `mimalloc` `Box::new_zeroed` 分段后端。
+
+---
+
 ## 六、标准化 Benchmark 对比手册（Stage 2 & Stage 3 通用执行脚本）
 
 每次到达 **Bench Gate 1（Stage 2 完成后）** 和 **Bench Gate 2（Stage 3 完成后）**，设置 `STAGE_TAG`（分别为 `2-make-parallel` 和 `3-seal-parallel`）按下面完全一致的命令跑满两套基准：
@@ -344,6 +359,7 @@ for (const file of fs.readdirSync(baseDir).sort()) {
 | **Stage 1** | **Commit 1**（可内分 `1A~1D` 4 个子提交） | 全量 Rust/JS 测试通过；静态尺寸断言 `16 B / 128 B / 8 B / 32 B / 24 B / 16 B` 成立；记录全部 `POC-UNSAFE` 点 | 全图 `ModuleGraphData` 彻底扁平化（`NormalModule` `424 B → 128 B`、`Connection` `48 B → 32 B`、退役 `rollback/*` 与 `MGM` `OverlayMap` 全图深拷贝、缓存 `restore` 零废分配）、CSR + `16 B ModuleMeta` 局部性收益 |
 | **Stage 2** | **Commit 2** + **Bench Gate 1** | 对比 `baseline`：`build_module_graph`、`walltime`（`threejs-10x-dev`）、`ecosystem-benchmark` 各 `*_development-mode` 及 HMR | `make` 多核扩展性彻底打开，消除 `TaskLoop` 单写者串行墙、80%+ 重复依赖边模块构造，且模块/边/依赖/结果全部对位无锁直写 `ConcurrentArena` 零收尾搬运 |
 | **Stage 3** | **Commit 3** + **Bench Gate 2** | 同时对比 `Stage 2` 与 `baseline`：`walltime`（`threejs-10x-prod`）、18 个 Seal Stage 微基准、`ecosystem-benchmark` 各 `*_production-mode` | Seal 20 个 Pass 消除 `HashMap` 串行归并墙与 `ExportsInfo` 克隆搬运，Tree-shaking / `CodeSplitter` / Scope Hoisting / `CodeGen` 多核墙钟耗时全面下降 |
+| **Stage 4** | **Commit 4** + **Bench Gate 3**（A/B 实验） | 对比 `Stage 3`：量化单块连续 `mmap(MAP_NORESERVE)` 一级平坦基址 vs `mimalloc` `Box::new_zeroed` 二级段表的净差值 | 验证砍掉 `spine` 二级跳转与纯 OS 页/THP 对齐的极限收益，用实测数据决定最终物理分配后端 |
 
 ---
 
@@ -352,8 +368,8 @@ for (const file of fs.readdirSync(baseDir).sort()) {
 PoC 跑完 Stage 3 Bench 后，最终输出的总结报告必须固定包含以下 **3 个部分**：
 
 1. **分阶段性能与内存实测对比表**：
-   - 仓内 CI Benchmark（`walltime` `threejs-10x` + `benches` 各单阶段 + `module_graph_rebuild_memory`）：`Baseline` vs `Stage 2 (Make 并发)` vs `Stage 3 (Make + Seal 并发)`；
-   - `~/projects/rspack-ecosystem-benchmark`（`10000` / `arco-pro` / `rome` 的 dev、prod、hmr 耗时与峰值 RSS）：`Baseline` vs `Stage 2` vs `Stage 3`。
+   - 仓内 CI Benchmark（`walltime` `threejs-10x` + `benches` 各单阶段 + `module_graph_rebuild_memory`）：`Baseline` vs `Stage 2 (Make 并发)` vs `Stage 3 (Make + Seal 并发)` vs `Stage 4 (Virtual Flat mmap A/B)`；
+   - `~/projects/rspack-ecosystem-benchmark`（`10000` / `arco-pro` / `rome` 的 dev、prod、hmr 耗时与峰值 RSS）：`Baseline` vs `Stage 2` vs `Stage 3` vs `Stage 4`。
 2. **全量 `POC-UNSAFE` 绕过问题与正式化收敛清单**（由 `rg -n "POC-UNSAFE" crates/` 自动扫描核对，零遗漏）：
 
    | 编号 | 代码位置 (`file:line`) | 用 `unsafe` 绕过的具体问题 | PoC 依赖的物理安全前提 | 正式合入 `main` 时的 Safe 收敛方案与工作量评估 |
