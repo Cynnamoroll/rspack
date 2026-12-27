@@ -19,8 +19,9 @@
 > 6. **终态彻底重构方案（通用 `ArenaIdx<T>` + 二合一 `ConcurrentArena` 全面重塑 `ModuleGraphData` + 静态 `struct Module` + `build_results` 独立表）**：[module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md)
 >    - 取消 `SegmentModuleStore` 并整目录退役 `module_graph/rollback/*`：以 `ArenaIdx<T>`（`Option == 4 B`）与二合一 `ConcurrentArena<I, T, const SEG_LEN: usize>` 统一承载模块域（`module_metas` `16 B` + `module_data` `128 B` + `build_results` `8 B` + `module_nodes`）、连接域（`connections` `32 B`）、依赖域（`dep_nodes` `24 B` + `dep_to_conn` `4 B` + `dep_conditions` `16 B`）及单一 `Option<ModuleGraphSealState>` 瞬态层，并与旧过渡方案做完整内存布局对比。
 >    - **对应大重构 PoC 分步执行与双基准（`~/projects/rspack-ecosystem-benchmark` + 仓内 CI Benchmark）评测方案**：[module-static-enum-poc-plan.md](./module-static-enum-poc-plan.md)（按「数据结构独立提交 → Make 并发改造 + Bench → Seal 并行改造 + Bench」三阶段推进，含 `POC-UNSAFE` 快速绕过与结论登记规范）。
-> 7. **二期演进方案（保留 `Arc<dyn Dependency>` + `ConcurrentArena` `64 B` 静态读缓存 + `DependencyId` 退出缓存）**：[dependency-arena-phase2-plan.md](./dependency-arena-phase2-plan.md)
->    - 一期完成后推进：不拆解 77 个 `Dependency` 结构体，缓存内改用模块局部 `LocalDepIdx(0..K)`（彻底消除 SWC 解析期百万次全局 `SeqCst` 原子争用与 `Meta::max_dependency_id`），入图与 `cache restore` 时由 `TlsCursor` 批量连续分配 `DependencyIdx` 并投影 `64 B` 单缓存行静态读缓存 `DependencyNode`。
+> 7. **二期演进规划（主线 A：`Dependency` `64 B` 静态读缓存去全局 ID；主线 B：`ChunkGraph / ChunkIdx / BlockIdx` 全量扁平化）**：[dependency-arena-phase2-plan.md](./dependency-arena-phase2-plan.md)
+>    - **主线 A**：不拆解 77 个 `Dependency` 结构体，缓存内改用模块局部 `LocalDepIdx(0..K)`（消除百万次全局 `SeqCst` 原子争用与 `Meta::max_dependency_id`），入图/`cache restore` 时批量连续分配 `DependencyIdx` 并投影 `64 B` 单缓存行静态读缓存 `DependencyNode`。
+>    - **主线 B**：`ChunkUkey / ChunkGroupUkey` 改为编译内稠密 `ChunkIdx / ChunkGroupIdx`（拍平 6 张核心 `FxHashMap` 并解锁 `ChunkBitSet`）；`ChunkGraph` 双端切入 `ModuleIdx` 数组 + 双态 `ChunkModuleSet (SmallVec / ModuleBitSet)` + 冻结 `ordered_modules`；合并消除 `ChunkGroup` 上 `2 × G` 张 `IdentifierMap`；`AsyncDependenciesBlock` 切入 `BlockIdx` 根治 Watch 行列号 `Ustr` 泄漏。
 
 ---
 

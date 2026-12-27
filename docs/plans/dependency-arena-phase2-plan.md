@@ -1,10 +1,9 @@
-# 二期架构方案：保留 `Arc<dyn Dependency>` + `ConcurrentArena` 静态读缓存 + `DependencyId` 退出缓存
+# 二期规划方案：`Dependency` 静态读缓存去全局 ID + `ChunkGraph / BlockIdx` 全量扁平化
 
-> 本文档为一期 **[module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md)** 与 **[module-static-enum-poc-plan.md](./module-static-enum-poc-plan.md)** 完成后的**二期独立演进方案（Phase 2）**。
+> 本文档为一期 **[module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md)** 与 **[module-static-enum-poc-plan.md](./module-static-enum-poc-plan.md)** 完成后的**二期独立演进规划（Phase 2）**，包含两条正交可独立推进的深水区扁平化主线：
 >
-> **一、二期边界划分**：
-> - **一期（当前三阶段 PoC）**：完全不动全仓 77 个 `Dependency` 结构体与 `ModuleBuildResult` 缓存序列化格式，仅在 `ModuleGraphData` 侧用 `ConcurrentArena` 承载模块、连接与按现成 `DependencyId` 对位索引的依赖表，确保以最小变量验证 Module + Make + Seal 并发收益；
-> - **二期（本方案）**：**保留 `Arc<dyn Dependency>`（零拆解 77 个依赖结构体）**，将 `DependencyId` 彻底移出持久化缓存（缓存内改用模块局部相对下标 `LocalDepIdx(u32)`，消灭 SWC 解析期百万次全局 `SeqCst` 原子争用），在入图与 `cache restore` 时通过 `TlsCursor` 批量连续分配 `DependencyIdx = ArenaIdx<DependencyNode>`，并在 `ConcurrentArena` 中建立 **`64 B` 单缓存行静态读缓存（Read Cache）**，消除 80%+ 热路径对 `Arc<dyn Dependency>` 的胖指针解引用与 vtable 虚调用。
+> - **二期主线 A（`Dependency` 静态读缓存与脱缓存 ID）**：**保留 `Arc<dyn Dependency>`（零拆解 77 个依赖结构体）**，将 `DependencyId` 彻底移出持久化缓存（缓存内改用模块局部 `LocalDepIdx(u32)`，消灭 SWC 解析期百万次全局 `SeqCst` 原子争用），在入图与 `cache restore` 时通过 `TlsCursor` 批量连续分配 `DependencyIdx = ArenaIdx<DependencyNode>`，并在 `ConcurrentArena` 中建立 **`64 B` 单缓存行静态读缓存（Read Cache）**，消除 80%+ 热路径对 `Arc<dyn Dependency>` 的胖指针解引用与 vtable 虚调用。
+> - **二期主线 B（`ChunkGraph`、`ChunkGroup` 与 `AsyncDependenciesBlock` 全量扁平化）**：废除 `ChunkUkey / ChunkGroupUkey` 的进程全局静态 `AtomicU32`，升级为编译内 `0..C` 稠密 `ChunkIdx / ChunkGroupIdx`（将 6 张核心 `FxHashMap` 拍平为连续数组并解锁 `ChunkBitSet`）；将 `ChunkGraph`（Module ↔ Chunk 二部图）双端从字符串哈希表改造为 `ModuleIdx` 平坦数组 + 自适应 `ChunkModuleSet (SmallVec / ModuleBitSet)` + 冻结 `ordered_modules`；合并消除 `ChunkGroup` 上 `2 × G` 张 `IdentifierMap`；并将 `AsyncDependenciesBlock` 切入 `BlockIdx` 彻底堵住动态 `import()` 长字符串全局 `Ustr` 驻留泄漏。
 
 ---
 
@@ -184,9 +183,69 @@ bitflags::bitflags! {
 
 ---
 
-## 五、分步实施顺序（二期内部 4 小步）
+## 五、二期主线 B：`ChunkGraph`、`ChunkGroup` 与 `AsyncDependenciesBlock` 全量扁平化
 
-1. **Step 2A（`DependencyNode` 读缓存先行，不动缓存格式）**：先在 `ModuleGraphData::dep_nodes` 中落好 `64 B` `DependencyNode` 静态属性投影与 `DependencyView<'a>`，将热路径虚调用切到读缓存；
-2. **Step 2B（`LocalDepIdx` 替换 6 处模块内交叉引用）**：将 `code_generation_dependencies`、`all_star_exports`、CSS ICSS、HMR Accept、`BranchGuard` 切换为 `LocalDepIdx(u32)` + `all_dependencies[local_idx]` 映射；
-3. **Step 2C（15 个依赖方法签名注入 `DependencyIdx` / `DependencyView` 并删 `Dependency::id(&self)`）**：移除全部 77 个依赖结构体的 `id: DependencyId` 字段，彻底删除 `CompilerContext::dependenc_id_generator` 与 `Meta::max_dependency_id`；
-4. **Step 2D（切入 `TlsCursor.dependency` 批量连续分配 `DependencyIdx` + Benchmark 验收）**：利用 `rspack-ecosystem-benchmark` 与 `build_module_graph` / `persistent_cache_restore` 量化消除百万次 `SeqCst` 原子争用与依赖虚调用的净收益。
+在一期完成 `ModuleGraphData` 的 `ModuleIdx` 扁平化后，Seal 中后段最大的剩余哈希表开销集中在 `BuildChunkGraphArtifact`（[chunk_graph/mod.rs](../../crates/rspack_core/src/chunk_graph/mod.rs)、[chunk_graph_module.rs](../../crates/rspack_core/src/chunk_graph/chunk_graph_module.rs)、[chunk_graph_chunk.rs](../../crates/rspack_core/src/chunk_graph/chunk_graph_chunk.rs)、[ukey.rs](../../crates/rspack_core/src/ukey.rs)、[chunk_group.rs](../../crates/rspack_core/src/chunk_group.rs)）。本主线将其全面接入 `ArenaIdx` 与位图体系：
+
+### 5.1 `ChunkIdx` / `ChunkGroupIdx` 编译内 `0..C` 稠密化（淘汰进程全局静态 `AtomicU32`）
+
+- **现状痛点**：[ukey.rs:5,35](../../crates/rspack_core/src/ukey.rs#L5) 使用进程级 `static NEXT_CHUNK_UKEY: AtomicU32` 与 `NEXT_CHUNK_GROUP_UKEY` 全局递增发号。虽然它们从不进持久化缓存，但跨多轮 Watch rebuild 或多 Compiler 会无限向上累加变稀疏，迫使全仓 **6 张核心表**全部只能用 `FxHashMap`：
+  - `ChunkByUkey`（[lib.rs:332](../../crates/rspack_core/src/lib.rs#L332)）与 `ChunkGroupByUkey`（[lib.rs:440](../../crates/rspack_core/src/lib.rs#L440)）
+  - `ChunkGraph::chunk_graph_chunk_by_chunk_ukey`（[chunk_graph/mod.rs:20](../../crates/rspack_core/src/chunk_graph/mod.rs#L20)）
+  - `Compilation` 上的 `cgc_runtime_requirements_artifact`、`chunk_hashes_artifact`、`chunk_render_artifact`
+- **改造设计**：
+  1. 改为每轮 `Compilation`（`BuildChunkGraphArtifact`）内从 `0` 开始分配的 **`ChunkIdx = ArenaIdx<Chunk>`** 与 **`ChunkGroupIdx = ArenaIdx<ChunkGroup>`**（`Option == 4 B`，回收空槽走空闲栈）；
+  2. 上述 **6 张 `FxHashMap` 全部升级为连续 `Vec<Option<T>>` 平坦数组**（`O(1)` 下标直取、0 哈希，且 `Chunk` 与 `ChunkGraphChunk` 直接同下标对位，消除每次查 Chunk 连查两张 `FxHashMap`）；
+  3. 单次编译 Chunk 数通常仅 `10 ~ 2000` 个，直接解锁紧凑的 **`ChunkBitSet`**（2000 个 Chunk 仅 `256 B` = 4 条 Cache Line）！
+
+### 5.2 `ChunkGraph`（Module ↔ Chunk 二部图）双端去字符串哈希表与集合位图化
+
+`ChunkGraph` 在 `SplitChunks`、`MergeDuplicateChunks`、`RemoveEmptyChunks`、`ModuleConcatenation`、`CodeGeneration`、`RuntimeRequirements`、`CreateHash` 中被查询数百万次：
+
+1. **Module → Chunks 端（`ChunkGraphModule`）**：
+   - 将 `chunk_graph_module_by_module_identifier: IdentifierMap<ChunkGraphModule>`（[chunk_graph/mod.rs:19](../../crates/rspack_core/src/chunk_graph/mod.rs#L19)）替换为按 **`ModuleIdx::slot_index()` 对位索引的平坦数组 / `ConcurrentArena`**；
+   - 将 `ChunkGraphModule::chunks: SsoHashSet<ChunkUkey>`（[chunk_graph_module.rs:109](../../crates/rspack_core/src/chunk_graph/chunk_graph_module.rs#L109)，占 40 B）替换为有序 `SmallVec<[ChunkIdx; 4]>`（高频共享基础模块如 `react` 超阈值自动升级 `ChunkBitSet`），使整颗 `ChunkGraphModule`（含 `extras: Option<Box<ChunkGraphModuleExtras>>`）压至 **`32 B`（半条 Cache Line）**。
+2. **Chunk → Modules 端（`ChunkGraphChunk`）**：
+   - **现状痛点**：[chunk_graph_chunk.rs:85-93](../../crates/rspack_core/src/chunk_graph/chunk_graph_chunk.rs#L85-L93) 为**每一个 Chunk** 单独维护一张 `modules: IdentifierSet`（500 个 Chunk 即 500 张字符串 `HashSet`）与一张 `entry_modules: IdentifierLinkedMap`；
+   - **自适应双态 `ChunkModuleSet`**：
+     ```rust
+     pub enum ChunkModuleSet {
+       /// 小异步 Chunk（<= 32 模块）：有序紧凑内联/小数组，零位图冗余
+       Small(SmallVec<[ModuleIdx; 8]>),
+       /// 大入口 / Vendor Chunk（> 32 模块）：2 万模块仅占 2.5 KB！
+       BitSet(ModuleBitSet),
+     }
+     ```
+   - `entry_modules` 替换为 `SmallVec<[(ModuleIdx, ChunkGroupIdx); 2]>`（99% Chunk 仅 0~1 个入口模块，省去每 Chunk 一张 `LinkedHashMap`），`source_types_by_module` 替换为 `FxHashMap<ModuleIdx, SourceTypeBits(u16)>`；
+   - **三大算法级加速**：
+     - **`is_module_in_chunk(module_idx, chunk_idx)`**：从两次哈希查表降至 **1 次数组索引 + 1 条位测试（`< 1 ns`）**；
+     - **`MergeDuplicateChunks` 与 `SplitChunks` 批量集合运算**：判断两 Chunk 模块集合相等/子集、或从原父 Chunk 批量剥离被拆分的公共模块集（`parent.modules &= !split_modules`），从逐个 `HashSet` 循环增删升级为 **`u64` 按位批处理**；
+     - **一次排序多阶段共享 `ordered_modules: Option<Box<[ModuleIdx]>>`**：在 `OptimizeChunkModules` 与 `ModuleIds` 定型后，按每个 Chunk 并行一次性生成排好序的连续模块切片，后续 `RuntimeRequirements`、`CreateHash`、`CreateChunkAssets` 直接遍历该切片，彻底消除多阶段重复 `.collect::<Vec<_>>()` + 排序。
+
+### 5.3 消除 `ChunkGroup` 身上的 `2 × G` 张 `IdentifierMap`
+
+- **现状痛点**：[chunk_group.rs:33-34](../../crates/rspack_core/src/chunk_group.rs#L33-L34) 在每个 `ChunkGroup` 上分别维护 `module_pre_order_indices: IdentifierMap<u32>` 与 `module_post_order_indices: IdentifierMap<u32>`（300 个动态 `import()` 即 **600 张字符串哈希表**），外加 [build_chunk_graph_artifact.rs:28](../../crates/rspack_core/src/artifacts/build_chunk_graph_artifact.rs#L28) 的 `module_idx: IdentifierMap<(u32, u32)>`；
+- **改造设计**：两表合一并切入 `ModuleIdx` 键（`FxHashMap<ModuleIdx, (u32, u32)>`，大入口 `ChunkGroup` 与 `BuildChunkGraphArtifact::module_idx` 直接用按 `ModuleIdx::slot_index()` 索引的紧凑数组），哈希表数量减半、彻底消除 `CodeSplitter` 写入与 CSS 模块排序时的字符串哈希。
+
+### 5.4 `AsyncDependenciesBlock` 切入 `LocalBlockIdx` + `BlockIdx`（根治 Watch 行列号 `Ustr` 泄漏）
+
+- **现状痛点**：每个动态 `import('./foo')` 都会在 [dependencies_block.rs:189-215](../../crates/rspack_core/src/dependencies_block.rs#L189-L215) 把父模块 ID、子请求和源码位置 `|loc=12:4-12:25` 拼成 ~200 B 长字符串并驻留进全局永不释放的 `Ustr` 池，用作 `ModuleGraph::blocks` 与 `ChunkGraph::{block_to_chunk_group_ukey, block_loading_chunks}` 的键——**Watch 模式下用户每次换行导致 `loc` 行号变化，都会向全局 `Ustr` 池永久泄漏新字符串**！
+- **改造设计**：
+  1. 与 `LocalDepIdx` 完全对称：单模块 `ModuleBuildResult` 缓存内用 `LocalBlockIdx(u32)`（0 字符串拼接、0 `Ustr` 驻留），入图时在 `ModuleGraphData::blocks: ConcurrentArena<BlockIdx, AsyncDependenciesBlockRef, BLOCK_SEG_LEN>` 分配 4 B **`BlockIdx = ArenaIdx<AsyncDependenciesBlock>`**；
+  2. `ChunkGraph::block_to_chunk_group_ukey` 与 `block_loading_chunks` 同步拍平为按 `BlockIdx::slot_index()` 索引的 `Vec<Option<ChunkGroupIdx>>` 与 `Vec<Option<SmallVec<[ChunkIdx; 2]>>>`；
+  3. 联动收益：上文 `2.2` 节 `DependencyNode::parent_block` 也从 `8 B`（`Option<AsyncDependenciesBlockIdentifier>`）进一步缩至 **`4 B`（`Option<BlockIdx>`）**！
+
+---
+
+## 六、二期分步实施顺序（主线 A 与主线 B 正交可独立推进）
+
+### 主线 A：`Dependency` 静态读缓存与脱缓存 ID（Step 2A-1 ~ 2A-4）
+1. **Step 2A-1（`DependencyNode` `64 B` 读缓存先行，不动缓存格式）**：在 `ModuleGraphData::dep_nodes` 落地 `64 B` `DependencyNode` 静态属性投影与 `DependencyView<'a>`，将热路径虚调用切到读缓存；
+2. **Step 2A-2（`LocalDepIdx` 替换 6 处模块内交叉引用）**：将 `code_generation_dependencies`、`all_star_exports`、CSS ICSS、HMR Accept、`BranchGuard` 切换为 `LocalDepIdx(u32)` + `all_dependencies[local_idx]` 映射；
+3. **Step 2A-3（15 个依赖方法签名注入 `DependencyView` 并删 `Dependency::id(&self)`）**：移除全部 77 个依赖结构体的 `id: DependencyId` 字段，彻底删除 `CompilerContext::dependenc_id_generator` 与 `Meta::max_dependency_id`；
+4. **Step 2A-4（切入 `TlsCursor.dependency` 批量连续分配 `DependencyIdx` + Benchmark 验收）**：用 `rspack-ecosystem-benchmark` 与 `build_module_graph` / `persistent_cache_restore` 量化消除百万次 `SeqCst` 原子争用与依赖虚调用的净收益。
+
+### 主线 B：`ChunkGraph / ChunkGroup / BlockIdx` 扁平化（Step 2B-1 ~ 2B-3）
+1. **Step 2B-1（`ChunkIdx / ChunkGroupIdx` 编译内稠密化）**：改造 `ukey.rs`、`ChunkByUkey`、`ChunkGroupByUkey`、`ChunkGraph::chunk_graph_chunk_by_chunk_ukey` 及 `cgc_* / chunk_*` Artifact 为连续数组；
+2. **Step 2B-2（`ChunkGraph` 双端拍平 + `ChunkModuleSet` 位图化 + `ChunkGroup` 合并）**：将 `ChunkGraphModule` 对齐 `ModuleIdx`，`ChunkGraphChunk` 切入 `ChunkModuleSet` + `ordered_modules`，加速 `SplitChunks` / `MergeDuplicateChunks` / `CreateHash` / `CreateChunkAssets`；
+3. **Step 2B-3（`BlockIdx` 替换 `AsyncDependenciesBlockIdentifier`）**：消除动态 `import()` 长字符串拼接与 Watch `Ustr` 驻留增长，拍平 `block_to_chunk_group_ukey` 与 `block_loading_chunks`。
