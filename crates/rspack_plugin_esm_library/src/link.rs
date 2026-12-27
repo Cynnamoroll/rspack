@@ -69,7 +69,103 @@ pub(crate) struct ExportsContext {
   re_exports: FxIndexMap<ReExportFrom, FxHashMap<Atom, FxHashSet<Atom>>>,
 }
 
-type EntrySources = FxHashMap<(ModuleIdentifier, Atom), (ChunkUkey, Atom)>;
+#[derive(Default)]
+struct EntrySources {
+  owners: FxHashMap<(ModuleIdentifier, Atom), (ChunkUkey, Atom)>,
+  namespaces: FxHashMap<(ModuleIdentifier, Atom), ModuleIdentifier>,
+}
+
+impl EntrySources {
+  // A wrapped entry exposes re-exports as property reads. If a hoisted entry
+  // also publishes its namespace, route every alias through the existing
+  // interop slot. The factory still owns its local reads and side effects.
+  fn collect_namespaces(
+    &mut self,
+    entries: &FxIndexSet<(ModuleIdentifier, ChunkUkey)>,
+    resolver: &ConcatenationBindingResolver,
+  ) {
+    let ctx = resolver.context;
+    let graph = ctx.module_graph;
+    let mut candidates = FxHashMap::<Atom, IdentifierSet>::default();
+    for &(id, _) in entries {
+      if !resolver.module_to_info_map[&id].is_external()
+        || graph
+          .get_incoming_connections(&id)
+          .any(|edge| edge.original_module_identifier.is_some())
+      {
+        continue;
+      }
+      let module = graph.module_by_identifier(&id).expect("entry module");
+      let mut reads = IdentifierSet::default();
+      let mut aliases = Vec::new();
+      for dep in module.get_dependencies() {
+        let Some(&target) = graph.module_identifier_by_dependency_id(dep.id()) else {
+          continue;
+        };
+        if matches!(dep.dependency_type(), DependencyType::EsmImportSpecifier) {
+          reads.insert(target);
+        } else if let Some(export) = dep.downcast_ref::<ESMExportImportedSpecifierDependency>()
+          && export.name.is_some()
+          && export.get_ids(graph).is_empty()
+          && !dep.get_phase().is_defer()
+          && let ExportMode::ReexportFakeNamespaceObject(mode) = export.get_mode(
+            graph,
+            None,
+            ctx.module_graph_cache,
+            ctx.exports_info_artifact,
+          )
+        {
+          aliases.push((mode.name, target));
+        }
+      }
+      for (name, target) in aliases {
+        if !reads.contains(&target) {
+          candidates.entry(name.clone()).or_default().insert(target);
+          self.namespaces.insert((id, name), target);
+        }
+      }
+    }
+    if candidates.is_empty() {
+      return;
+    }
+
+    let mut shared = IdentifierSet::default();
+    for &(id, _) in entries {
+      if resolver.module_to_info_map[&id].is_external() {
+        continue;
+      }
+      let strict = graph
+        .module_by_identifier(&id)
+        .expect("entry module")
+        .build_meta()
+        .strict_esm_module();
+      let exports = ctx.exports_info_artifact.get_exports_info_data(&id);
+      for (name, info) in exports.exports().iter() {
+        let Some(targets) = candidates.get(name) else {
+          continue;
+        };
+        if !info.is_reexport() {
+          continue;
+        }
+        let plan = resolver.resolve(&id, vec![name.clone()], strict);
+        if matches!(plan.target, ConcatenationBindingTarget::InteropNamespace(_))
+          && targets.contains(&plan.info_id)
+        {
+          shared.insert(plan.info_id);
+        }
+      }
+    }
+    self.namespaces.retain(|_, target| shared.contains(target));
+  }
+
+  fn request(&self, module: ModuleIdentifier, name: &Atom) -> (ModuleIdentifier, Vec<Atom>) {
+    if let Some(&source) = self.namespaces.get(&(module, name.clone())) {
+      (source, vec![])
+    } else {
+      (module, vec![name.clone()])
+    }
+  }
+}
 
 struct DeconflictSymbolsContext<'a> {
   runtime_module_used_names: &'a FxHashSet<Atom>,
@@ -2130,15 +2226,27 @@ var {} = {{}};
         let allow_rename = allow_rename
           && (binding_resolver.module_to_info_map[&entry_module].is_external()
             || !exports[&entry_chunk].dynamic_names.contains(&name));
-        let source = sources.get(&(entry_module, name.clone())).cloned();
+        let (target, ids) = sources.request(entry_module, &name);
+        // Keep the wrapped entry's execution and all its ordinary property reads.
+        if target != entry_module {
+          let chunk = link.get_mut_unwrap(&current_chunk);
+          Self::add_require(
+            entry_module,
+            None,
+            None,
+            &mut chunk.name_allocator,
+            required.entry(current_chunk).or_default(),
+          );
+        }
+        let source = sources.owners.get(&(entry_module, name.clone())).cloned();
         let source_chunk = source.as_ref().map_or(current_chunk, |s| s.0);
         let required = required.entry(source_chunk).or_default();
         let chunk_link = link.get_mut_unwrap(&source_chunk);
         let Some(binding) = self.get_binding(
           None,
           binding_resolver,
-          &entry_module,
-          vec![name.clone()],
+          &target,
+          ids,
           needed_namespace_objects,
           false,
           false,
@@ -2482,6 +2590,9 @@ var {} = {{}};
       // Only publishers can own eager reads. Prefer an existing namespace in
       // the facade, but take property snapshots before the facade executes.
       let mut sources = EntrySources::default();
+      if entries.len() > 1 {
+        sources.collect_namespaces(&entries, binding_resolver);
+      }
       let mut chunks = entries.iter().map(|e| e.1).collect::<FxIndexSet<_>>();
       let cache = &mut re_export_star_cache;
       if chunks.len() > 1 {
@@ -2520,7 +2631,8 @@ var {} = {{}};
             if self.skip_entry_export(name, chunk, entry_chunk_ukey) {
               continue;
             }
-            let plan = binding_resolver.resolve(&module, vec![name.clone()], strict);
+            let (target, ids) = sources.request(module, name);
+            let plan = binding_resolver.resolve(&target, ids, strict);
             if binding_resolver.module_to_info_map[&plan.info_id].is_external() {
               // Only plan actual ExternalInterop slots. Inline values have no accessor.
               let accessor = match plan.target {
@@ -2593,7 +2705,7 @@ var {} = {{}};
           }
           let (_, source) = owners.get(&(slot, Some(name.clone()))).unwrap_or(owner);
           chunks.insert(source.0);
-          sources.insert((module, name), source.clone());
+          sources.owners.insert((module, name), source.clone());
         }
       }
 
