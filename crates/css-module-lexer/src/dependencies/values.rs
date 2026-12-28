@@ -86,30 +86,17 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
     content_start: Pos,
     content_end: Pos,
   ) -> Option<()> {
-    match self.scope {
-      Scope::InAtImport(ref mut import_data) => {
-        return Self::handle_import_url(
-          &mut self.handle_warning,
-          import_data,
-          lexer,
-          start,
-          end,
-          content_start,
-          content_end,
-        );
-      }
-      Scope::InBlock => {
-        let value = lexer.slice(content_start, content_end)?;
-        let magic_comments = Self::magic_comments_before(lexer, start);
-        self.dependency_context.push_dependency(Dependency::Url {
-          request: value,
-          range: Range::new(start, end),
-          kind: UrlRangeKind::Function,
-          magic_comments,
-        });
-      }
-      Scope::TopLevel => {}
+    if !matches!(self.scope, Scope::InBlock) {
+      return Some(());
     }
+    let value = lexer.slice(content_start, content_end)?;
+    let magic_comments = Self::magic_comments_before(lexer, start);
+    self.dependency_context.push_dependency(Dependency::Url {
+      request: value,
+      range: Range::new(start, end),
+      kind: UrlRangeKind::Function,
+      magic_comments,
+    });
     Some(())
   }
 
@@ -119,79 +106,48 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
     start: Pos,
     end: Pos,
   ) -> Option<()> {
-    match self.scope {
-      Scope::InAtImport(ref mut import_data) => {
-        let inside_url = matches!(
-          self.balanced.last(),
-          Some(last) if matches!(last.kind, BalancedItemKind::Function(FunctionKind::Url))
-        );
-        let url_magic_comments = self.balanced.last().and_then(|item| item.magic_comments);
-        return Self::handle_import_string(
-          &mut self.handle_warning,
-          import_data,
-          lexer,
-          start,
-          end,
-          inside_url,
-          url_magic_comments,
-        );
-      }
-      Scope::InBlock => {
-        if self.balanced.is_empty()
-          && let Some(mode_data) = &self.mode_data
-          && mode_data.is_property_local_mode()
-          && matches!(
-            self.declaration.kind,
-            PropertyKind::GridTemplateLike | PropertyKind::GridTemplateAreas
-          )
-        {
-          for range in parse_grid_template_area_ranges(lexer.slice(start + 1, end - 1)?, start + 1)
-          {
-            let name = lexer.slice(range.start, range.end)?;
-            self.push_local_ident_decl(LocalIdentKind::Grid, name, range);
-          }
-        }
-        let Some(last) = self.balanced.last() else {
-          return Some(());
-        };
-        let kind = match last.kind {
-          BalancedItemKind::Function(FunctionKind::Url) => UrlRangeKind::String,
-          BalancedItemKind::Function(FunctionKind::ImageSet) => UrlRangeKind::Function,
-          _ => return Some(()),
-        };
-        let mut magic_comments = Self::magic_comments_before(lexer, start);
-        if magic_comments.is_none()
-          && let Some(range) = last.magic_comments
-        {
-          magic_comments = lexer.slice(range.start, range.end);
-        }
-        let value = lexer.slice(start + 1, end - 1)?;
-        self.dependency_context.push_dependency(Dependency::Url {
-          request: value,
-          range: Range::new(start, end),
-          kind,
-          magic_comments,
-        });
-      }
-      Scope::TopLevel => {}
+    if !matches!(self.scope, Scope::InBlock) {
+      return Some(());
     }
+    if self.balanced.is_empty()
+      && let Some(mode_data) = &self.mode_data
+      && mode_data.is_property_local_mode()
+      && matches!(
+        self.declaration.kind,
+        PropertyKind::GridTemplateLike | PropertyKind::GridTemplateAreas
+      )
+    {
+      for range in parse_grid_template_area_ranges(lexer.slice(start + 1, end - 1)?, start + 1) {
+        let name = lexer.slice(range.start, range.end)?;
+        self.push_local_ident_decl(LocalIdentKind::Grid, name, range);
+      }
+    }
+    let Some(last) = self.balanced.last() else {
+      return Some(());
+    };
+    let kind = match last.kind {
+      BalancedItemKind::Function(FunctionKind::Url) => UrlRangeKind::String,
+      BalancedItemKind::Function(FunctionKind::ImageSet) => UrlRangeKind::Function,
+      _ => return Some(()),
+    };
+    let mut magic_comments = Self::magic_comments_before(lexer, start);
+    if magic_comments.is_none()
+      && let Some(range) = last.magic_comments
+    {
+      magic_comments = lexer.slice(range.start, range.end);
+    }
+    let value = lexer.slice(start + 1, end - 1)?;
+    self.dependency_context.push_dependency(Dependency::Url {
+      request: value,
+      range: Range::new(start, end),
+      kind,
+      magic_comments,
+    });
     Some(())
   }
 
-  pub(super) fn handle_semicolon(
-    &mut self,
-    lexer: &mut Lexer<'s>,
-    start: Pos,
-    end: Pos,
-  ) -> Option<()> {
+  pub(super) fn handle_semicolon(&mut self, lexer: &mut Lexer<'s>, end: Pos) -> Option<()> {
     match self.scope {
-      Scope::InAtImport(_) => {
-        let Scope::InAtImport(import_data) = std::mem::replace(&mut self.scope, Scope::TopLevel)
-        else {
-          unreachable!();
-        };
-        return self.finish_import_at_rule(lexer, &import_data, start, end);
-      }
       Scope::InBlock => self.finish_property_value(lexer, end)?,
       Scope::TopLevel => {
         self.is_next_rule_prelude = true;
@@ -227,25 +183,7 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
     if function == FunctionKind::Url {
       item.magic_comments = preceding_comment_range(stream.slice_trusted(0, start));
     }
-    let magic_comments = item.magic_comments;
-    let at_import_top_level =
-      matches!(self.scope, Scope::InAtImport(_)) && self.balanced.is_empty();
     self.balanced.push(item, self.mode_data.as_mut());
-
-    if let Scope::InAtImport(ref mut import_data) = self.scope
-      && Self::handle_import_function(
-        import_data,
-        stream,
-        function,
-        at_import_top_level,
-        start,
-        end,
-        magic_comments,
-      )?
-    {
-      self.balanced.pop(self.mode_data.as_mut());
-      return Some(());
-    }
 
     match function {
       FunctionKind::Var if self.is_active_local_mode() => {
@@ -465,11 +403,6 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
             return Some(());
           };
           return self.lex_composes(stream, local_classes, start);
-        }
-      }
-      Scope::InAtImport(ref mut import_data) => {
-        if self.balanced.is_empty() {
-          Self::handle_import_ident(import_data, stream, start, end);
         }
       }
       Scope::TopLevel => {

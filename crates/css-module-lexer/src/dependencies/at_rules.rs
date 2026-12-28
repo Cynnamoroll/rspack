@@ -1,7 +1,7 @@
 use smallvec::SmallVec;
 
 use super::{
-  LexDependencies,
+  LexDependencies, preceding_comment_range,
   properties::{is_reserved_container_query_ident, normalize_keyword},
   state::{AtRuleKind, PureSelectorState, ScanContext, Scope, WarningHandler},
 };
@@ -29,18 +29,18 @@ enum AtRuleModeWrapper {
 }
 
 #[derive(Debug)]
-pub(super) struct ImportData<'s> {
-  pub(super) start: Pos,
-  pub(super) magic_comments: Option<&'s str>,
-  pub(super) prelude: ImportPrelude<'s>,
-  pub(super) url: Option<&'s str>,
-  pub(super) url_range: Option<Range>,
-  pub(super) supports: ImportDataSupports<'s>,
-  pub(super) layer: ImportDataLayer<'s>,
+struct ImportData<'s> {
+  start: Pos,
+  magic_comments: Option<&'s str>,
+  prelude: ImportPrelude<'s>,
+  url: Option<&'s str>,
+  url_range: Option<Range>,
+  supports: ImportDataSupports<'s>,
+  layer: ImportDataLayer<'s>,
 }
 
 impl ImportData<'_> {
-  pub(super) fn new(start: Pos) -> Self {
+  fn new(start: Pos) -> Self {
     Self {
       start,
       magic_comments: None,
@@ -52,18 +52,18 @@ impl ImportData<'_> {
     }
   }
 
-  pub(super) fn in_supports(&self) -> bool {
-    matches!(self.supports, ImportDataSupports::InSupports { .. })
+  fn in_supports(&self) -> bool {
+    matches!(self.supports, ImportDataSupports::InSupports)
   }
 
-  pub(super) fn layer_range(&self) -> Option<&Range> {
+  fn layer_range(&self) -> Option<&Range> {
     let ImportDataLayer::EndLayer { range, .. } = &self.layer else {
       return None;
     };
     Some(range)
   }
 
-  pub(super) fn supports_range(&self) -> Option<&Range> {
+  fn supports_range(&self) -> Option<&Range> {
     let ImportDataSupports::EndSupports { range, .. } = &self.supports else {
       return None;
     };
@@ -72,25 +72,25 @@ impl ImportData<'_> {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ImportPrelude<'s>(SmallVec<[ImportPreludeNode<'s>; 2]>);
+struct ImportPrelude<'s>(SmallVec<[ImportPreludeNode<'s>; 2]>);
 
 impl<'s> ImportPrelude<'s> {
-  pub(super) fn push(&mut self, node: ImportPreludeNode<'s>) {
+  fn push(&mut self, node: ImportPreludeNode<'s>) {
     self.0.push(node);
   }
 
-  pub(super) fn is_empty(&self) -> bool {
+  fn is_empty(&self) -> bool {
     self.0.is_empty()
   }
 
-  pub(super) fn icss_import_url(&self) -> Option<(&'s str, &Range)> {
+  fn icss_import_url(&self) -> Option<(&'s str, &Range)> {
     let [ImportPreludeNode::IcssUrlCandidate { name, range }] = self.0.as_slice() else {
       return None;
     };
     Some((name, range))
   }
 
-  pub(super) fn first_non_url_before(&self, url_range: &Range) -> Option<&Range> {
+  fn first_non_url_before(&self, url_range: &Range) -> Option<&Range> {
     self.0.iter().find_map(|node| {
       let range = node.range();
       if range.start >= url_range.start || matches!(node, ImportPreludeNode::Url { .. }) {
@@ -103,7 +103,7 @@ impl<'s> ImportPrelude<'s> {
 }
 
 #[derive(Debug)]
-pub(super) enum ImportPreludeNode<'s> {
+enum ImportPreludeNode<'s> {
   IcssUrlCandidate { name: &'s str, range: Range },
   Url { range: Range },
   Layer { range: Range },
@@ -124,16 +124,35 @@ impl ImportPreludeNode<'_> {
 }
 
 #[derive(Debug)]
-pub(super) enum ImportDataSupports<'s> {
+enum ImportDataSupports<'s> {
   None,
   InSupports,
   EndSupports { value: &'s str, range: Range },
 }
 
 #[derive(Debug)]
-pub(super) enum ImportDataLayer<'s> {
+enum ImportDataLayer<'s> {
   None,
   EndLayer { value: &'s str, range: Range },
+}
+
+#[derive(Debug)]
+enum ImportStackItem {
+  Url {
+    start: Pos,
+    magic_comments: Option<Range>,
+  },
+  Layer {
+    start: Pos,
+    end: Pos,
+  },
+  Supports {
+    start: Pos,
+    end: Pos,
+  },
+  Paren,
+  Square,
+  Curly,
 }
 
 impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
@@ -572,7 +591,7 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
   }
 
   /// Consume the remainder of a `{ ... }` block after its opening `{` has been consumed.
-  pub(super) fn skip_curly_block(stream: &mut TokenStream<'_, 's>) -> Option<()> {
+  fn skip_curly_block(stream: &mut TokenStream<'_, 's>) -> Option<()> {
     let mut components = ComponentValues::default();
     components.consume(TokenKind::LeftCurlyBracket);
     while components.is_nested() {
@@ -593,11 +612,10 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
       Scope::InBlock => {
         self.set_scan_context(stream, ScanContext::BlockItem);
       }
-      Scope::InAtImport(_) => {}
     }
   }
 
-  pub(super) fn handle_import_url(
+  fn handle_import_url(
     handle_warning: &mut WarningHandler<'s, W>,
     import_data: &mut ImportData<'s>,
     lexer: &Lexer<'s>,
@@ -629,7 +647,7 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
     Some(())
   }
 
-  pub(super) fn handle_import_string(
+  fn handle_import_string(
     handle_warning: &mut WarningHandler<'s, W>,
     import_data: &mut ImportData<'s>,
     lexer: &Lexer<'s>,
@@ -676,7 +694,7 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
     Some(())
   }
 
-  pub(super) fn handle_import_function(
+  fn handle_import_function(
     import_data: &mut ImportData<'s>,
     stream: &mut TokenStream<'_, 's>,
     function: FunctionKind,
@@ -704,12 +722,10 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
       import_data.prelude.push(ImportPreludeNode::Other {
         range: Range::new(start, end),
       });
-    } else if function == FunctionKind::Supports {
-      import_data.supports = ImportDataSupports::InSupports;
     }
 
     let layer_end = at_import_top_level && function == FunctionKind::Layer;
-    let supports_end = function == FunctionKind::Supports;
+    let supports_end = at_import_top_level && function == FunctionKind::Supports;
     if layer_end || supports_end {
       let Some(close) = stream.fast_forward(TokenKind::RightParenthesis) else {
         return Some(false);
@@ -730,7 +746,7 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
     Some(false)
   }
 
-  pub(super) fn handle_import_ident(
+  fn handle_import_ident(
     import_data: &mut ImportData<'s>,
     stream: &TokenStream<'_, 's>,
     start: Pos,
@@ -763,7 +779,7 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
     }
   }
 
-  pub(super) fn finish_import_at_rule(
+  fn finish_import_at_rule(
     &mut self,
     lexer: &Lexer<'s>,
     import_data: &ImportData<'s>,
@@ -875,6 +891,148 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
     Some(())
   }
 
+  fn lex_import_at_rule(&mut self, stream: &mut TokenStream<'_, 's>, start: Pos) -> Option<()> {
+    let mut import_data = ImportData::new(start);
+    let mut stack: SmallVec<[ImportStackItem; 4]> = SmallVec::new();
+
+    loop {
+      let token = stream.next(false).token;
+      let tok_start = token.range.start;
+      let tok_end = token.range.end;
+      match token.kind {
+        TokenKind::Eof => return None,
+        TokenKind::Semicolon => {
+          return self.finish_import_at_rule(stream.lexer(), &import_data, tok_start, tok_end);
+        }
+        TokenKind::LeftCurlyBracket => {
+          if stack.is_empty() {
+            return Self::skip_curly_block(stream);
+          }
+          stack.push(ImportStackItem::Curly);
+        }
+        TokenKind::RightCurlyBracket => {
+          if stack.is_empty() {
+            return Some(());
+          }
+          if matches!(stack.last(), Some(ImportStackItem::Curly)) {
+            stack.pop();
+          }
+        }
+        TokenKind::LeftParenthesis => stack.push(ImportStackItem::Paren),
+        TokenKind::RightParenthesis => {
+          if matches!(
+            stack.last(),
+            Some(ImportStackItem::Curly | ImportStackItem::Square) | None
+          ) {
+            continue;
+          }
+          let Some(last) = stack.pop() else {
+            continue;
+          };
+          let not_in_supports = !import_data.in_supports();
+          match last {
+            ImportStackItem::Url { start, .. } if not_in_supports => {
+              import_data.url_range = Some(Range::new(start, tok_end));
+            }
+            ImportStackItem::Layer { start, end } if not_in_supports => {
+              import_data.layer = ImportDataLayer::EndLayer {
+                value: stream.slice(end, tok_end - 1)?,
+                range: Range::new(start, tok_end),
+              };
+            }
+            ImportStackItem::Supports { start, end } => {
+              import_data.supports = ImportDataSupports::EndSupports {
+                value: stream.slice(end, tok_end - 1)?,
+                range: Range::new(start, tok_end),
+              };
+            }
+            _ => {}
+          }
+        }
+        TokenKind::LeftSquareBracket => stack.push(ImportStackItem::Square),
+        TokenKind::RightSquareBracket if matches!(stack.last(), Some(ImportStackItem::Square)) => {
+          stack.pop();
+        }
+        TokenKind::Function => {
+          let function = stream.function_kind();
+          let at_import_top_level = stack.is_empty();
+          let magic_comments = (at_import_top_level && function == FunctionKind::Url)
+            .then(|| preceding_comment_range(stream.slice_trusted(0, tok_start)))
+            .flatten();
+          if Self::handle_import_function(
+            &mut import_data,
+            stream,
+            function,
+            at_import_top_level,
+            tok_start,
+            tok_end,
+            magic_comments,
+          )? {
+            continue;
+          }
+          let item = if at_import_top_level {
+            match function {
+              FunctionKind::Url => ImportStackItem::Url {
+                start: tok_start,
+                magic_comments,
+              },
+              FunctionKind::Layer => ImportStackItem::Layer {
+                start: tok_start,
+                end: tok_end,
+              },
+              FunctionKind::Supports => ImportStackItem::Supports {
+                start: tok_start,
+                end: tok_end,
+              },
+              _ => ImportStackItem::Paren,
+            }
+          } else {
+            ImportStackItem::Paren
+          };
+          stack.push(item);
+        }
+        TokenKind::Url if stack.is_empty() => {
+          Self::handle_import_url(
+            &mut self.handle_warning,
+            &mut import_data,
+            stream.lexer(),
+            tok_start,
+            tok_end,
+            token.value_range.start,
+            token.value_range.end,
+          )?;
+        }
+        TokenKind::QuotedString | TokenKind::BadString => {
+          let (inside_url, url_magic_comments) = match stack.last() {
+            Some(ImportStackItem::Url { magic_comments, .. }) => (true, *magic_comments),
+            None => (false, None),
+            _ => continue,
+          };
+          Self::handle_import_string(
+            &mut self.handle_warning,
+            &mut import_data,
+            stream.lexer(),
+            tok_start,
+            tok_end,
+            inside_url,
+            url_magic_comments,
+          )?;
+        }
+        TokenKind::Ident if stack.is_empty() => {
+          Self::handle_import_ident(&mut import_data, stream, tok_start, tok_end);
+        }
+        TokenKind::AtKeyword
+          if stack.is_empty() && !import_data.in_supports() && import_data.url.is_none() =>
+        {
+          import_data.prelude.push(ImportPreludeNode::Other {
+            range: Range::new(tok_start, tok_end),
+          });
+        }
+        _ => {}
+      }
+    }
+  }
+
   pub(super) fn handle_at_keyword(
     &mut self,
     stream: &mut TokenStream<'_, 's>,
@@ -908,8 +1066,9 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
         self.restore_scan_context_for_scope(stream);
         return Some(());
       }
-      self.set_scan_context(stream, ScanContext::AtRule(kind));
-      self.scope = Scope::InAtImport(ImportData::new(start));
+      self.lex_import_at_rule(stream, start)?;
+      self.set_scan_context(stream, ScanContext::TopLevel);
+      self.is_next_rule_prelude = true;
       return Some(());
     }
     self.set_scan_context(stream, ScanContext::AtRule(kind));
