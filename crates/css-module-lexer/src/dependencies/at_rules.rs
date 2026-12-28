@@ -1057,7 +1057,7 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
       return Some(());
     }
     if kind == AtRuleKind::Import {
-      if !self.allow_import_at_rule {
+      if self.structural_block_depth > 0 || !matches!(self.scope, Scope::TopLevel) {
         self.handle_warning.handle_warning(Warning {
           range: Range::new(start, end),
           kind: WarningKind::NotPrecededAtImport,
@@ -1065,6 +1065,12 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
         Self::skip_at_rule(stream)?;
         self.restore_scan_context_for_scope(stream);
         return Some(());
+      }
+      if !self.allow_import_at_rule {
+        self.handle_warning.handle_warning(Warning {
+          range: Range::new(start, end),
+          kind: WarningKind::NotPrecededAtImport,
+        });
       }
       self.lex_import_at_rule(stream, start)?;
       self.set_scan_context(stream, ScanContext::TopLevel);
