@@ -2,12 +2,12 @@
 
 > 本文档是按 **[module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md)（通用 `ArenaIdx<T>` + 二合一 `ConcurrentArena<I, T, SEG_LEN>` 全面重塑 `ModuleGraphData`：`16 B ModuleMeta` + `128 B #[repr(align(64))] struct Module` + `8 B build_results` + `32 B Connection` + `24 B DependencyNode` + `ModuleGraphSealState` + `ModuleView<'a>`）** 落地的**完整大重构 PoC 执行手册**。
 >
-> 核心执行节奏严格分为 **3 大必选提交阶段 + 1 个可选虚拟内存后端 A/B 实验阶段 + 3 道全量 Benchmark 对比关卡**（以改造前基线为锚点）：
+> 核心执行节奏严格分为 **3 大必选提交阶段 + 1 个底层分配后端三方案对比实验阶段（Stage 3 vs Stage 4A `-128 B` 页头补偿 vs Stage 4B 单块 `mmap`）+ 3 道全量 Benchmark 对比关卡**（以改造前基线为锚点）：
 > 1. **Stage 0（基线锁定）**：在改动前统一采集 `~/projects/rspack-ecosystem-benchmark` 与仓内 CI Benchmark（`walltime` + `benches` + 内存快照）的 `baseline`；
-> 2. **Stage 1（数据结构彻底重构，独立提交）**：扩展 `rspack_allocative` 支持具名常量泛型容器，落地 `ArenaIdx<T>` + `IdxAllocator` + 二合一 `ConcurrentArena`（基于 `mimalloc` `alloc_zeroed` 延迟物理页提交），取消 `SegmentModuleStore` 并退役 `module_graph/rollback/*`，整体重塑 `ModuleGraphData` 与 `ModuleGraphSealState`，通过 `16 B ModuleView<'a>` 中间兼容态分步平滑迁移全仓调用点，全量测试通过后**单独提交**；
+> 2. **Stage 1（数据结构彻底重构，独立提交）**：扩展 `rspack_allocative` 支持具名常量泛型容器，落地 `ArenaIdx<T>` + `IdxAllocator` + 二合一 `ConcurrentArena`（方案 A：常规 `2^k` `mimalloc` `alloc_zeroed` 延迟物理页提交），取消 `SegmentModuleStore` 并退役 `module_graph/rollback/*`，整体重塑 `ModuleGraphData` 与 `ModuleGraphSealState`，通过 `16 B ModuleView<'a>` 中间兼容态分步平滑迁移全仓调用点，全量测试通过后**单独提交**；
 > 3. **Stage 2（Make 阶段无锁直线并发改造，独立提交 + Bench Gate 1）**：彻底删除 `TaskLoop` 单写者调度器，切入 `tokio::spawn` work-stealing 直线流水线 + `papaya` 无锁前置去重 + 各域 `ConcurrentArena` 原地对位无锁直写（消灭 `staged_edges` / `staged_build_results` / 收尾 `ModuleMeta` 扫描投影），**单独提交后跑全套 Bench 对比改造前 `baseline`**；
-> 4. **Stage 3（Seal 阶段全链路并行化改造，独立提交 + Bench Gate 2）**：落地 Per-Segment 原地无锁并行写、并行图算法（BFS / 分桶 `ExportsInfo` / 基于 `ConcurrentArena` `is_seal` 段的三步并发 Scope Hoisting）与跨 Pass DAG / Cache-Hot 融合，**单独提交后跑全套 Bench 同时对比 Stage 2 与改造前 `baseline`**；
-> 5. **Stage 4（底层分配后端 A/B 实验，独立提交 + Bench Gate 3）**：在 `ConcurrentArena` 封装层内部切换「单次 `mmap(MAP_NORESERVE)` 连续平坦虚拟内存后端（砍掉 `frozen[4096]` 二级段表跳转 + 100% OS 页对齐 + 虚拟块复用池）」，**实测对比 Stage 3 `mimalloc` 分段后端的真实墙钟与 RSS 差异**，用数据决策最终后端。
+> 4. **Stage 3（Seal 阶段全链路并行化改造，独立提交 + Bench Gate 2）**：落地 Per-Segment 原地无锁并行写、并行图算法（BFS / 分桶 `ExportsInfo` / 基于 `ConcurrentArena` `is_seal` 段的三步并发 Scope Hoisting）与跨 Pass DAG / Cache-Hot 融合，**单独提交后跑全套 Bench 同时对比 Stage 2 与改造前 `baseline`**（同时作为底层分配后端三方案对比的 **方案 A 基线 `3-seal-parallel`**）；
+> 5. **Stage 4（底层分配后端三方案对比实验：一期选型 A vs B + 终极方案 C 摸高，独立提交 + Bench Gate 3）**：在业务代码 0 改动前提下，先用 **Stage 4A（方案 B：`-128 B` 页头补偿段）** 对比 **Stage 3（方案 A：常规 `2^k` `mimalloc` 段）** 决定一期落地选型（有收益则采用，无收益则不做 `-128 B` 补偿直接保留方案 A）；再用 **Stage 4B（方案 C：直通 OS 连续虚拟页 `mmap` 平坦内存）** 摸清终极方案的性能/内存上限（因跨平台开发成本，方案 C 短期一期先不上，仅作上限参照与后续演进依据）。
 
 ---
 
@@ -249,22 +249,38 @@ pnpm --dir tests/rspack-test run test -t "cacheCases"
 
 ---
 
-## 五（附）、Stage 4：绕过 `mimalloc` 的单块连续 `mmap` 平坦虚拟内存后端 A/B 实验（独立提交 + Bench Gate 3）
+## 五（附）、Stage 4：底层分配后端三方案控制变量对比实验（Stage 3 vs Stage 4A `-128 B` 页头补偿 vs Stage 4B 单块 `mmap`）
 
-由于 `ConcurrentArena<I, T, SEG_LEN>` 已将底层物理存储完全隔离在模块内部，在 Stage 3 完成后，仅用 ~150 行代码在 Unix（Linux / macOS）上实现 **`VirtualFlatBackend` A/B 对比实验**（详细原理与跨平台边界见 [module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md#23-底层分配器行为剖析mimalloc-v3-对齐规律-vs-单次-mmap--virtualalloc-平坦虚拟内存后端)）：
+由于 `ConcurrentArena<I, T, SEG_LEN>` 已将底层物理存储完全收敛在模块内部，Stage 3（**方案 A：常规 `2^k` `mimalloc` `Box::new_zeroed` 分段**，`3-seal-parallel`）完成后，通过 **Stage 4A** 与 **Stage 4B** 两次极轻量独立提交完成**三方案控制变量对比**（底层原理详见 [module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md#23-底层分配器三方案剖析与对比常规-2k-mimalloc-vs--128-b-页头补偿段-vs-单次-mmap--virtualalloc-平坦虚拟内存)）：
 
-1. **实验改动内容（业务代码 0 行改动，仅替换 `ConcurrentArena` 内部后端）**：
-   - **禁止每段单独调 `mmap`**（会引发内核锁与 TLB Shootdown 退化）；改为每张 `ConcurrentArena` 初始化时**仅调 1 次 `mmap(NULL, ARENA_MAX_SEGS * SEG_LEN * size_of::<Option<T>>(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)`** 预留连续虚拟地址空间（OS 按需缺页给物理页，初始 RSS 为 0）；
-   - **消除二级段目录**：删去 `frozen[4096]` 与 `active[4096]` 两层指针表，`get(idx)` / `put_active(idx, val)` 直接降维成单指令基址偏移 `base_ptr.add(idx.slot_index())`，且 100% 严格对齐 OS 4 KB / 16 KB / 2 MB THP 物理页；
-   - **加进程级轻量虚拟块回收栈**：`ModuleGraph` drop 时不调 `munmap`（规避 `ModuleExecutor` 与多实例测试的跨核 TLB Shootdown），仅对高水位内活跃段析构元素并重置清零（Linux `madvise(MADV_DONTNEED)`，macOS 按 16 KB 对齐 `mmap(MAP_FIXED)` 重置匿名零页）后压入全局空闲池复用。
-2. **单独提交并执行 Bench Gate 3（`STAGE_TAG="4-virtual-mmap"`，以 `3-seal-parallel` 为直接对比基线）**：
-   - **决策准则**：若端到端 `walltime` / `ecosystem-benchmark` 较 Stage 3 再快 **`>= 1.5% ~ 2%`**（或峰值 RSS 显著更优），则在正式化阶段补齐 Windows `VirtualAlloc(MEM_RESERVE + 按 64 KB MEM_COMMIT)` 与 `wasm32` 回退；若差距 **`< 0.5%`**，正式方案直接保留零平台维护成本的 `mimalloc` `Box::new_zeroed` 分段后端。
+### 4.1 Stage 4A（方案 B）：段分配少 `128 B` 页头补偿（`128 KiB - 128 B` `mimalloc` Singleton 段，`Commit 4A`）
+1. **实验改动内容（~20 行纯 Safe Rust，0 跨平台系统调用）**：
+   - **瞄准 `> 64 KiB` Singleton 档位避开 `mi_bin` 向上取整**：`mimalloc v3` 对 `<= 64 KiB` 请求会经 `mi_bin` 向上取整回原 `2^k` 桶（如 `32 KiB - 128 B` 会被取整回 `32 KiB`）；因此将主力段目标窗口定在 **`128 KiB - 128 B = 130,944 B`**（`> 64 KiB` Singleton 档，不取整），使 `128 B (mi_page_t 页头) + 130,944 B == 128 KiB (2 × 64 KiB Slice)` 严丝合缝闭合在 32 张 4 KB 页 / 8 张 16 KB 页内，**彻底消除尾端 `+128 B` 跨 OS 页与跨 `64 KiB` Slice 错位溢出**；
+   - **保持 `ArenaIdx` 100% 纯位运算寻址**：`ArenaIdx` 虚拟步长仍取 `2^k`（如 `ModuleIdx` 低 20 位改为 `10b seg_id + 10b offset` 虚拟步长 `1024`，`ConnectionIdx` 低 22 位改为 `10b seg_id + 12b offset` 虚拟步长 `4096`，`frozen` 段表同步从 `32 KB` 缩至 `8 KB` 常驻 L1d），而 `Segment` 物理数组长度取零余数整除的 **`PHYSICAL_SEG_LEN = (131072 - 128) / size_of::<Option<T>>()`**（`128 B Module` = `1023`、`32 B Connection` = `4092`、`24 B DependencyNode` = `5456`、`16 B ModuleMeta` = `8184`），`TlsCursor` 在 `next_off == PHYSICAL_SEG_LEN` 时换行到下一段，继续走 `Box::new_zeroed` 按需缺页提交。
+2. **单独提交并执行 Bench Gate 3A（`STAGE_TAG="4a-mimalloc-minus-128b"`，直接对比 `3-seal-parallel`）**：
+   - **隔离归因目标**：纯粹量化在 `mimalloc` 内部**消除页错位 / `64 KiB` Slice 溢出 + 段目录缩入 L1d** 的墙钟耗时与峰值 RSS 收益。
+
+### 4.2 Stage 4B（方案 C）：绕过 `mimalloc` 的单块连续 `mmap(MAP_NORESERVE)` 平坦虚拟内存后端（`Commit 4B`）
+1. **实验改动内容（Unix ~150 行 `VirtualFlatBackend`，业务代码 0 行改动）**：
+   - **严禁每段单独调 `mmap`**；改为每张 `ConcurrentArena` 初始化时**仅调 1 次 `mmap(NULL, MAX_SLOTS * size_of::<Option<T>>(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)`** 预留连续虚拟地址空间（OS 按需缺页给物理页，初始 RSS 为 0）；
+   - **消除二级段目录**：删去 `frozen` 与 `active` 两层指针表，`get(idx)` / `put_active(idx, val)` 直接降维成单指令基址偏移 `base_ptr.add(idx.slot_index())`，且基址 100% 对齐 OS 4 KB / 16 KB / 2 MiB THP 页首；
+   - **加进程级轻量虚拟块回收栈**：`ModuleGraph` drop 时不调 `munmap`（规避 `ModuleExecutor` 与多实例测试的跨核 TLB Shootdown），仅对高水位内已触碰区间析构元素并重置清零（Linux `madvise(MADV_DONTNEED)`，macOS 按 16 KB 对齐 `mmap(MAP_FIXED)` 重置匿名零页）后压入全局空闲池复用。
+2. **单独提交并执行 Bench Gate 3B（`STAGE_TAG="4b-virtual-mmap"`，同时对比 `4a-mimalloc-minus-128b` 与 `3-seal-parallel`）**：
+   - **上限探底目标**：跨平台直通 OS 虚拟页是架构终极形态，但短期因四平台（Linux / macOS / Windows / `wasm32`）开发与回收池成本**一期先不合入 `main`**；PoC 在 Unix 上实测该分支旨在摸清「消除二级段表跳转 + 原生整页对齐」的**理论上限**，评估后续排期的投入产出比。
+
+### 4.3 三方案定位与一期选型结论
+- **长期终极方案（方案 C / Stage 4B：跨平台直接向 OS 申请整页连续虚拟内存 `mmap / VirtualAlloc`）**：
+  - 一级基址直达 + 100% OS 整页/大页对齐，定为**终极演进方案**；
+  - **短期一期因跨平台开发成本先不上**，PoC 阶段仅用来看清理论性能与 RSS 上限（若上限空间可观，作为后续独立迭代再补齐 Windows `VirtualAlloc` + 进程级虚拟块回收池 + `wasm32` 回退）。
+- **一期落地选型（方案 A 常规 `2^k` `mimalloc` vs 方案 B `-128 B` 页头补偿段）**：
+  1. **若 `Stage 4A (-128 B)` 相比 `Stage 3 (常规 2^k)` 有明确实测正收益**：一期采用**方案 B（`128 KiB - 128 B` 页头补偿 `mimalloc` 段）**；
+  2. **若 `Stage 4A (-128 B)` 相比 `Stage 3` 没有明显收益**：**一期不做 `-128 B` 补偿方案**，直接保留最简的**方案 A（常规 `2^k` `mimalloc` 分段）**。
 
 ---
 
-## 六、标准化 Benchmark 对比手册（Stage 2 & Stage 3 通用执行脚本）
+## 六、标准化 Benchmark 对比手册（Stage 2 / Stage 3 / Stage 4A / Stage 4B 通用执行脚本）
 
-每次到达 **Bench Gate 1（Stage 2 完成后）** 和 **Bench Gate 2（Stage 3 完成后）**，设置 `STAGE_TAG`（分别为 `2-make-parallel` 和 `3-seal-parallel`）按下面完全一致的命令跑满两套基准：
+每次到达 **Bench Gate 1（Stage 2）**、**Bench Gate 2（Stage 3，方案 A）**、**Bench Gate 3A（Stage 4A，方案 B `-128 B`）** 和 **Bench Gate 3B（Stage 4B，方案 C `mmap`）**，设置对应 `STAGE_TAG`（`2-make-parallel` / `3-seal-parallel` / `4a-mimalloc-minus-128b` / `4b-virtual-mmap`）按下面完全一致的命令跑满两套基准：
 
 ### 6.1 仓库内置 CI Benchmark（`walltime` + `benches` + 内存快照）
 
@@ -358,8 +374,9 @@ for (const file of fs.readdirSync(baseDir).sort()) {
 | **Stage 0** | 无代码改动 | 锁定同机 `output-0-baseline` 与 Criterion `baseline` | 建立零噪声对比锚点 |
 | **Stage 1** | **Commit 1**（可内分 `1A~1D` 4 个子提交） | 全量 Rust/JS 测试通过；静态尺寸断言 `16 B / 128 B / 8 B / 32 B / 24 B / 16 B` 成立；记录全部 `POC-UNSAFE` 点 | 全图 `ModuleGraphData` 彻底扁平化（`NormalModule` `424 B → 128 B`、`Connection` `48 B → 32 B`、退役 `rollback/*` 与 `MGM` `OverlayMap` 全图深拷贝、缓存 `restore` 零废分配）、CSR + `16 B ModuleMeta` 局部性收益 |
 | **Stage 2** | **Commit 2** + **Bench Gate 1** | 对比 `baseline`：`build_module_graph`、`walltime`（`threejs-10x-dev`）、`ecosystem-benchmark` 各 `*_development-mode` 及 HMR | `make` 多核扩展性彻底打开，消除 `TaskLoop` 单写者串行墙、80%+ 重复依赖边模块构造，且模块/边/依赖/结果全部对位无锁直写 `ConcurrentArena` 零收尾搬运 |
-| **Stage 3** | **Commit 3** + **Bench Gate 2** | 同时对比 `Stage 2` 与 `baseline`：`walltime`（`threejs-10x-prod`）、18 个 Seal Stage 微基准、`ecosystem-benchmark` 各 `*_production-mode` | Seal 20 个 Pass 消除 `HashMap` 串行归并墙与 `ExportsInfo` 克隆搬运，Tree-shaking / `CodeSplitter` / Scope Hoisting / `CodeGen` 多核墙钟耗时全面下降 |
-| **Stage 4** | **Commit 4** + **Bench Gate 3**（A/B 实验） | 对比 `Stage 3`：量化单块连续 `mmap(MAP_NORESERVE)` 一级平坦基址 vs `mimalloc` `Box::new_zeroed` 二级段表的净差值 | 验证砍掉 `spine` 二级跳转与纯 OS 页/THP 对齐的极限收益，用实测数据决定最终物理分配后端 |
+| **Stage 3** | **Commit 3** + **Bench Gate 2** | 同时对比 `Stage 2` 与 `baseline`：`walltime`（`threejs-10x-prod`）、18 个 Seal Stage 微基准、`ecosystem-benchmark` 各 `*_production-mode` | Seal 20 个 Pass 消除 `HashMap` 串行归并墙与 `ExportsInfo` 克隆搬运，同时确立分配器三方案对比的 **方案 A（常规 `2^k` `mimalloc`）基线** |
+| **Stage 4A** | **Commit 4A** + **Bench Gate 3A**（一期选型对比） | 对比 `Stage 3 (方案 A)`：验证 `128 KiB - 128 B` `mimalloc` 页头补偿段（方案 B）的真实耗时与峰值 RSS 收益 | **一期二选一决策点**：有明确收益则上一期，没收益则不做 `-128 B` 补偿直接保留方案 A |
+| **Stage 4B** | **Commit 4B** + **Bench Gate 3B**（终极方案摸高） | 同时对比 `Stage 4A` 与 `Stage 3`：单块连续 `mmap(MAP_NORESERVE)` 直通 OS 整页的一级平坦基址耗时与 RSS | **终极方案上限探底**（短期因跨平台开发成本一期先不上，仅看上限供后续排期参考） |
 
 ---
 
@@ -367,9 +384,9 @@ for (const file of fs.readdirSync(baseDir).sort()) {
 
 PoC 跑完 Stage 3 Bench 后，最终输出的总结报告必须固定包含以下 **3 个部分**：
 
-1. **分阶段性能与内存实测对比表**：
-   - 仓内 CI Benchmark（`walltime` `threejs-10x` + `benches` 各单阶段 + `module_graph_rebuild_memory`）：`Baseline` vs `Stage 2 (Make 并发)` vs `Stage 3 (Make + Seal 并发)` vs `Stage 4 (Virtual Flat mmap A/B)`；
-   - `~/projects/rspack-ecosystem-benchmark`（`10000` / `arco-pro` / `rome` 的 dev、prod、hmr 耗时与峰值 RSS）：`Baseline` vs `Stage 2` vs `Stage 3` vs `Stage 4`。
+1. **分阶段性能与内存实测对比表（含分配后端三方案横向对比）**：
+   - 仓内 CI Benchmark（`walltime` `threejs-10x` + `benches` 各单阶段 + `module_graph_rebuild_memory`）：`Baseline` vs `Stage 2 (Make 并发)` vs `Stage 3 (方案 A: 常规 2^k mimalloc)` vs `Stage 4A (方案 B: -128 B 页头补偿 mimalloc 段)` vs `Stage 4B (方案 C: 单次 mmap 平坦虚拟内存)`；
+   - `~/projects/rspack-ecosystem-benchmark`（`10000` / `arco-pro` / `rome` 的 dev、prod、hmr 耗时与峰值 RSS）：`Baseline` vs `Stage 2` vs `Stage 3 (方案 A)` vs `Stage 4A (方案 B)` vs `Stage 4B (方案 C)`。
 2. **全量 `POC-UNSAFE` 绕过问题与正式化收敛清单**（由 `rg -n "POC-UNSAFE" crates/` 自动扫描核对，零遗漏）：
 
    | 编号 | 代码位置 (`file:line`) | 用 `unsafe` 绕过的具体问题 | PoC 依赖的物理安全前提 | 正式合入 `main` 时的 Safe 收敛方案与工作量评估 |

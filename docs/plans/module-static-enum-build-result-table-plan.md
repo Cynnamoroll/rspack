@@ -184,31 +184,43 @@ pub struct ConcurrentArena<I, T, const SEG_LEN: usize> {
 
 ---
 
-### 2.3 底层分配器行为剖析：`mimalloc v3` 对齐规律 vs 单次 `mmap / VirtualAlloc` 平坦虚拟内存后端
+### 2.3 底层分配器三方案剖析与对比：常规 `2^k` `mimalloc` vs `-128 B` 页头补偿段 vs 单次 `mmap / VirtualAlloc` 平坦虚拟内存
 
-核对仓内实际编译的 `mimalloc v3`（`crates/rspack_allocator` → `libmimalloc-sys 0.1.44` `c_src/mimalloc/v3`）源码后，`ConcurrentArena` 的物理内存分配遵循以下设计规范与可选升级路径：
+核对仓内实际编译的 `mimalloc v3`（`crates/rspack_allocator` → `libmimalloc-sys 0.1.44` `c_src/mimalloc/v3`）源码后，`ConcurrentArena` 拥有 **3 种可插拔物理分配方案**（将在 PoC Stage 3 / Stage 4A / Stage 4B 中同机定量对比）：
 
-#### 1. `mimalloc v3` 真实行为与两条硬性实现规则（Stage 1~3 默认后端）
+| 维度 | 方案 A：常规 `2^k` `mimalloc` 分段（Stage 1~3 默认） | 方案 B：`N × 64 KiB - 128 B` 页头补偿 `mimalloc` 段（Stage 4A） | 方案 C：单次 `mmap / VirtualAlloc` 平坦虚拟内存（Stage 4B） |
+| --- | --- | --- | --- |
+| **物理分配粒度** | 纯 `2^k` 字节 `Box::new_zeroed`（如 `32 KiB` / `128 KiB`） | **`128 KiB - 128 B = 130,944 B`** `Box::new_zeroed`（命中 `> 64 KiB` Singleton 档） | 每张表初始化仅调 **1 次** `mmap(MAP_NORESERVE)` / `VirtualAlloc(MEM_RESERVE)` |
+| **OS 页与 `64 KiB` Slice 对齐** | 段首位于 `page + 128 B`；尾端多跨 `+128 B` 到下一张 OS 页（若为 `128 KiB` 则 `128 B + 128 KiB` 溢出占 3 个 `64 KiB` Slice = `192 KiB`） | **`128 B (mi_page_t) + 130,944 B == 128 KiB` 严丝合缝整除**！严格闭合在 `2 × 64 KiB` Slice（32 张 4 KB 页 / 8 张 16 KB 页）内，**0 跨页/跨 Slice 错位溢出** | 基址 **100% 严格对齐 OS 4 KB / 16 KB / 2 MiB THP 页首**，0 页头偏移 |
+| **读路径寻址深度** | 二级：`frozen[seg_id]`（`32 KB` 目录）→ `seg_ptr + offset` | 二级：`frozen[seg_id]`（段扩容 4 倍后目录缩至 **`8 KB` 常驻 L1d**）→ `seg_ptr + offset`（纯位运算不变） | **一级**：彻底消除 `frozen / active` 段表，`*(base_ptr + idx.slot_index())` 单指令直达 |
+| **跨平台与维护成本** | 0 平台差异，纯 Safe/标准分配器接口 | **0 平台差异**，仅改段物理容量常量与 `TlsCursor` 换行阈值（~20 行纯 Rust） | 需维护 Linux / macOS / Windows / `wasm32` 四套虚拟内存回收与提交逻辑（~150–250 行 `unsafe`） |
+| **演进定位与一期决策** | **一期保底方案**（若方案 B 实测无明显收益，一期直接用它，不做 `-128 B` 补偿） | **一期低成本候选**（PoC 实测有明确正收益才上一期，无收益则放弃） | **长期终极方案**（短期因跨平台开发成本一期先不上，PoC 仅做 Unix 实验摸清理论上限） |
+
+#### 1. 方案 A（常规 `2^k` `mimalloc` 分段）与两条通用硬性铁律
 - **1 GiB 用户态虚拟池 + OS Demand Paging**：
-  - `<= 32 MiB`（`MI_ARENA_MAX_OBJ_SIZE = 512 × 64 KiB`）且对齐 `<= 64 KiB` 的块**不会**每次调 OS `mmap`，而是在 `mimalloc` 预留的 1 GiB `mi_arena_t` 虚拟池内用原子位图切分 `64 KiB` Slice（`2 KB/4 KB` 段走 `64 KiB` Small 页，`32 KB` 段走 `512 KiB` Medium 页）；
-  - 无论 Linux、macOS 还是 Windows，OS 物理页（RSS）均在**首次向该 4 KB/16 KB 页写入字节触发 Page Fault** 时才按需分配（Linux 下 `mimalloc` 默认还对大块启用 `MADV_HUGEPAGE` 透明 2 MiB 大页优化 TLB）。
-- **`+128 B` 页头偏移与 Cache Line 对齐（严禁给 `Segment` 加 `#[repr(align(4096))]`！）**：
-  - `mimalloc v3` 在每张 `64 KiB / 512 KiB` `mi_page_t` 起始偏移 `0` 处存放 `128 B` 页头（`MI_PAGE_INFO_SIZE = 128 B`），仅对 `<= 1 KiB`（`MI_PAGE_MAX_START_BLOCK_ALIGN2`）的 2 幂次块做自身大小自然对齐；所有 `> 1 KiB` 的段均从 **`page + 128 B`** 开始；
-  - `128 B` 恰为 x86 `64 B` Cache Line 的 2 倍、Apple Silicon `128 B` 缓存行扇区的 1 倍，因此段内 `16 B / 32 B / 64 B / 128 B` 元素 **100% 严格对齐硬件 Cache Line 边界**，且 `512 KiB` 页末尾未使用的 `32,640 B`（`reserved = 15`）永不写入、**物理 RSS 浪费为 0 B**；
-  - **避坑铁律 A**：**严禁给 `Segment` 强加 `#[repr(align(4096))]`**——一旦 `align > 1024 B`，`mimalloc`（`alloc-aligned.c:80-83`）会退化为 `size + align - 1` 过度分配（`4 KB` 段变 `8 KB` 浪费 50%，`32 KB` 段变 `40 KB` 浪费 25%）；保持对齐 `<= 64 B / 128 B` 即可零浪费命中快路径；
-  - **避坑铁律 B**：建段必须走 **`alloc_zeroed`（`Box::new_zeroed` / `mi_zalloc`）** 而非用户态 `[const { None }; SEG_LEN]` 赋值！因所有表元素 `Option<T>` 均利用 `NonNull` / `NonZeroU32` niche 使 `None == 全 0`，`mi_zalloc` 识别 OS 新匿名零页（`memid.initially_zero`）直接跳过 `memset`，使未写满尾段的后半部分**连物理页都不分配（0 RSS）**。
+  - `<= 32 MiB`（`MI_ARENA_MAX_OBJ_SIZE = 512 × 64 KiB`）且对齐 `<= 64 KiB` 的块不走每次 OS `mmap`，而是在 `mimalloc` 预留的 1 GiB `mi_arena_t` 虚拟池内用原子位图切分 `64 KiB` Slice；OS 物理页（RSS）均在**首次向该页写入字节触发 Page Fault** 时才按需提交。
+- **`+128 B` 页头偏移与两条避坑铁律（方案 A 与方案 B 共同遵守）**：
+  - `mimalloc v3` 在每张 `mi_page_t` 起始偏移 `0` 处存放 `128 B` 页头（`MI_PAGE_INFO_SIZE = 128 B`），所有 `> 1 KiB` 的块均从 **`page + 128 B`** 开始（天然对齐 x86 `64 B` / Apple `128 B` Cache Line，无跨缓存行撕裂）；
+  - **避坑铁律 A**：**严禁给 `Segment` 强加 `#[repr(align(4096))]`**——一旦 `align > 1024 B`，`mimalloc`（`alloc-aligned.c:80-83`）会退化为 `size + align - 1` 过度分配（浪费 25%–50%）；
+  - **避坑铁律 B**：建段必须走 **`alloc_zeroed`（`Box::new_zeroed` / `mi_zalloc`）** 而非用户态 `[const { None }; SEG_LEN]` 赋值！因全表 `Option<T>` 均具全 `0` niche（`None == 0`），`mi_zalloc` 识别 OS 新匿名零页（`memid.initially_zero`）直接跳过 `memset`，使未写满尾段的后半部分**保持 0 物理 RSS**。
 
-#### 2. 绕过 `mimalloc` 直走 `mmap / VirtualAlloc` 的两种姿势对比与 A/B 演进后端
-- **错误姿势（每段单独 `mmap` / `VirtualAlloc`）——严禁采用**：
-  - 多核并发建段频繁争抢内核进程页表锁（`mm->mmap_lock`）、制造上千碎 VMA、`munmap` 触发全核 IPI **TLB Shootdown**，且 Windows `VirtualAlloc` 地址粒度硬限制为 `64 KiB`（小段虚拟空间膨胀 16~32 倍），性能显著劣于 `mimalloc`。
-- **高上限姿势（每张 `ConcurrentArena` 启动仅调 1 次 `mmap(MAP_NORESERVE)` / `VirtualAlloc(MEM_RESERVE)` 预留连续平坦虚拟空间 `VirtualFlatBackend`）**：
-  - 在 64 位系统（128 TiB 虚拟地址空间）上，按最大容量一次性为每张表预留连续虚拟地址（如 100 万模块上限：`module_metas` `16 MiB`、`module_data` `128 MiB`、`build_results` `8 MiB`、`connections` `128 MiB`，合计约 ~300 MiB 虚拟地址，初始物理 RSS 为 **`0 B`**）；
-  - **核心硬件收益（超越单纯“页对齐”）**：**彻底消除 `frozen[4096]` 与 `active[4096]` 二级段指针表**！整张表退化为一根永不 `realloc` 搬迁的连续基址 `base_ptr: NonNull<Option<T>>`，`arena.get(idx)` 从「查 `spine` → 追段指针 → 加段内偏移」的二级访存直接降维为 **`*(base_ptr.add(idx.slot_index()))` 单指令基址偏移直达**，同时 100% 严格对齐 OS 4 KB / 16 KB / 2 MB THP 页边界；
-  - **正式落地必须兜住的 4 个跨平台工程细节**（作为 Stage 4 A/B 实测收益达标后的正式化条件）：
-    1. **虚拟块进程级回收池（防 `munmap` TLB Shootdown）**：针对 Loader `importModule`（`ModuleExecutor` 子图）、多 Compiler 及单进程数千次单测高频建图/毁图场景，销毁图时不可直接 `munmap`，须将高水位以下已触碰区间重置后放回进程级空闲池复用；
-    2. **macOS 与 Linux 空段物理页回收差异**：Linux 对空段调 `madvise(MADV_DONTNEED)` 即可释放 RSS 并保证重读全 `0`；但 **macOS 的 `MADV_DONTNEED` / `MADV_FREE_REUSABLE` 不保证清零**，macOS 必须按 `16 KiB` 页粒度调用 `mmap(seg_ptr, len, PROT_READ|PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)` 原子重置为零页；
-    3. **Windows 两阶段提交**：先 `VirtualAlloc(..., MEM_RESERVE, PAGE_NOACCESS)` 预留整表，再在 `IdxAllocator` 首次触碰某 `64 KiB` 块时按原子位图调 `VirtualAlloc(..., MEM_COMMIT, PAGE_READWRITE)`，空块回收调 `VirtualFree(..., MEM_DECOMMIT)`；
-    4. **`wasm32` 与受限容器回退**：`wasm32`（`@rspack/browser`）或 `RLIMIT_AS`（`ulimit -v`）受限环境无缝回退至默认分段 `Box` 后端。
+#### 2. 方案 B（少分配 `128 B` 的页头补偿 Singleton 段——纯 `mimalloc` 内消除页错位）
+- **源码级关键前提：必须在 `> 64 KiB` Singleton 档位（如 `128 KiB - 128 B`）扣减，不可在 `<= 64 KiB` 扣减**：
+  - 在 `mimalloc v3`（`page-queue.c:63-95`）中，`<= 64 KiB`（`MI_LARGE_MAX_OBJ_SIZE`）的分配会先经 `mi_bin()` 向上取整到 73 个指数间距（12.5%）size-class bin——若申请 `32 KiB - 128 B = 32,640 B` 或 `4 KiB - 128 B = 3,968 B`，会被 `mi_bin` **原封不动向上取整回 `32,768 B` / `4,096 B`**，减 `128 B` 完全不生效；
+  - 一旦块体积 **`> 64 KiB`**，则进入 `mi_arenas_page_singleton_alloc`（`arena.c:750-759`），不再经过 bin 向上取整，而是直接按 `slice_count = ceil((128 + block_size) / 65536)` 分配连续 `64 KiB` Slice。此时取 **`SEG_BYTES = 128 KiB - 128 B = 130,944 B`**（或任意 `N × 64 KiB - 128 B, N >= 2`），满足：
+    $$128\text{ B }(\texttt{mi\_page\_t}) + 130,944\text{ B }(\texttt{Segment}) = 131,072\text{ B} = 2 \times 64\text{ KiB}$$
+    且 `130,944 = 128 × 3 × 11 × 31` **可被本方案全部槽位尺寸（`128 B / 32 B / 24 B / 16 B / 8 B / 4 B`）100% 零余数整除**（分别精确容纳 `1023 / 4092 / 5456 / 8184 / 16368 / 32736` 个槽位），既彻底根除尾端 `+128 B` 跨页/跨 Slice 溢出，又依托 `mi_zalloc` 零页延迟提交保证小项目未触碰尾页 **0 RSS 浪费**。
+- **保留 `ArenaIdx` 100% 纯位运算的「虚拟 `2^k` 步长 + 物理 `-128 B` 容量」技巧**：
+  - `ArenaIdx` 的位图编码继续保持 `2^k` 虚拟段步长 `VIRTUAL_SEG_LEN`（绝不引入 `idx / 1023` 整数除法）：例如 `ModuleIdx` 低 20 位调整为 `[19..10: seg_id(10b, 0..1023)] [9..0: offset(10b, 0..1023)]`（无需触碰高 12 位标签，最大仍容纳 `1024 × 1023 = 1,047,552` 个模块，且 `frozen` 段表从 `32 KB` 缩小 4 倍至 `8 KB`）；
+  - `Segment` 实际只分配 `[Option<T>; PHYSICAL_SEG_LEN]`（`128 B` `Module` 为 `1023` 槽，`32 B` `Connection` 为 `4092` 槽，`24 B` `DependencyNode` 为 `5456` 槽），`TlsCursor` 在 `next_off == PHYSICAL_SEG_LEN` 时即推进至下一 `seg_id`；`get(idx)` 保持 `seg_id = slot >> SHIFT`、`offset = slot & MASK` 的 2 条位运算直达。
+
+#### 3. 方案 C（终极方案：绕过 `mimalloc` 直通 OS 连续虚拟页 `VirtualFlatBackend`——一期仅测上限、暂不合入）
+- **演进定位**：跨平台直接向操作系统申请连续虚拟页是一级平坦寻址 + 100% OS 整页/大页对齐的**终极形态**；但因四平台系统调用与回收池开发验证成本较高，**短期一期先不合入 `main`**，在 PoC Stage 4B 中仅通过 Unix `mmap` 原型实测其性能与 RSS 天花板，为后续演进排期提供量化依据。
+- **严禁每段单独调 `mmap / VirtualAlloc`**：频繁内核 `mm->mmap_lock` 争用、碎 VMA、`munmap` 全核 **TLB Shootdown** 及 Windows `64 KiB` 地址粒度膨胀会使其劣化。
+- **单表一次 `mmap(MAP_NORESERVE)` / `VirtualAlloc(MEM_RESERVE)` 预留连续虚拟地址**：
+  - 在 64 位系统上为每张表一次性预留上限连续虚拟空间（全图合计 ~300 MiB 虚拟地址，初始物理 RSS 为 **`0 B`**）；
+  - **相对方案 B 的唯一增量收益**：在同样 0 页错位的基础上，**进一步砍掉 `frozen[seg_id]` 二级段表指针跳转**，使 `arena.get(idx)` 退化为单指令 `*(base_ptr.add(idx.slot_index()))`；
+  - **未来终极方案正式上线必须兜住的 4 个跨平台细节**：① 进程级虚拟块回收池（防 `ModuleExecutor` / 多实例测试高频 `munmap` TLB Shootdown）；② Linux `madvise(MADV_DONTNEED)` vs **macOS `mmap(MAP_FIXED | MAP_ANONYMOUS)` 16 KB 页原子归零**（macOS `MADV_DONTNEED` 不保证清零）；③ Windows `MEM_RESERVE` + 按 64 KB 位图 `MEM_COMMIT` / `MEM_DECOMMIT`；④ `wasm32` 与 `RLIMIT_AS` 受限容器回退至方案 A/B。
 
 ---
 

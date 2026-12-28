@@ -11,9 +11,9 @@
 >
 > ### 一期规划（Phase 1，保持对外公开 Hook 兼容）：全图 `ConcurrentArena` 重塑 `ModuleGraphData` + Make / Seal 并发化
 > 1. **终态核心数据结构（通用 `ArenaIdx<T>` + 二合一 `ConcurrentArena` 全面重塑 `ModuleGraphData` + 静态 `struct Module` + `build_results` 独立表）**：[module-static-enum-build-result-table-plan.md](./module-static-enum-build-result-table-plan.md)
->    - 取消 `SegmentModuleStore` 并整目录退役 `module_graph/rollback/*`：以 `ArenaIdx<T>`（`Option == 4 B`）、`ModuleGraph { inner: Arc<ModuleGraphData> }`、持 `Weak<ModuleGraphData>` 的多域 `TlsCursor` 与全图 8 张 `ConcurrentArena` 统一承载模块域、连接域、依赖域及单一 `Option<ModuleGraphSealState>` 瞬态层，并详细剖析 `mimalloc v3` `alloc_zeroed` 与单次 `mmap(MAP_NORESERVE)` 平坦虚拟内存后端。（早期无 `enum` 三表过渡方案存档对照见 [module-graph-data-structures.md](./module-graph-data-structures.md)。）
+>    - 取消 `SegmentModuleStore` 并整目录退役 `module_graph/rollback/*`：以 `ArenaIdx<T>`（`Option == 4 B`）、`ModuleGraph { inner: Arc<ModuleGraphData> }`、持 `Weak<ModuleGraphData>` 的多域 `TlsCursor` 与全图 8 张 `ConcurrentArena` 统一承载模块域、连接域、依赖域及单一 `Option<ModuleGraphSealState>` 瞬态层，并横向剖析底层物理分配三方案（常规 `2^k` `mimalloc` vs `-128 B` 页头补偿 Singleton 段 vs 单次 `mmap(MAP_NORESERVE)` 平坦虚拟内存）。（早期无 `enum` 三表过渡方案存档对照见 [module-graph-data-structures.md](./module-graph-data-structures.md)。）
 > 2. **一期大重构 PoC 分步执行与双基准评测手册**：[module-static-enum-poc-plan.md](./module-static-enum-poc-plan.md)
->    - 按「Stage 0 基线 → Stage 1 数据结构独立提交 → Stage 2 Make 并发 + Bench → Stage 3 Seal 并行 + Bench → Stage 4 平坦虚拟内存 `mmap` A/B 实验」推进，统一对比 `~/projects/rspack-ecosystem-benchmark` 与仓内 CI Benchmark，含 `POC-UNSAFE` 快速绕过与结论登记规范。
+>    - 按「Stage 0 基线 → Stage 1 数据结构独立提交 → Stage 2 Make 并发 + Bench → Stage 3 Seal 并行 + Bench（方案 A 基线）→ Stage 4A `-128 B` 页头补偿段对比（方案 B，一期有收益则用、没收益则不做补偿保留方案 A）→ Stage 4B 单块 `mmap` 直通 OS 整页探底（终极方案，短期先不上、仅测理论上限）」推进，统一对比 `~/projects/rspack-ecosystem-benchmark` 与仓内 CI Benchmark，含 `POC-UNSAFE` 快速绕过与结论登记规范。
 > 3. **Make 阶段并发架构**：[make-parallel-architecture.md](./make-parallel-architecture.md)
 >    - 彻底删除 `TaskLoop` 单写者调度器、`module_factory` 统一 `tokio::spawn` 借 work-stealing 分发、多域 `TlsCursor(Weak<ModuleGraphData>)` + 跨 `.await` 热缓存对位直写全图各 Arena、`papaya::HashMap` 无锁前置去重、阶段末单次 `Arc::get_mut` 零锁冻结。
 > 4. **Seal 阶段并发架构（兼容 Webpack 生命周期）**：[seal-parallel-architecture.md](./seal-parallel-architecture.md)
