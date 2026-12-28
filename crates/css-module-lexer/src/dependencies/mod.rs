@@ -421,9 +421,7 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
         ScanContext::Selector | ScanContext::ScopePrelude if selector_fast_forward_enabled => {
           self.fast_forward_selector(stream, keep_comments, has_mode);
         }
-        ScanContext::AtRule(_)
-          if !matches!(self.scope, Scope::InAtImport(_) | Scope::AtImportInvalid) =>
-        {
+        ScanContext::AtRule(_) if !matches!(self.scope, Scope::InAtImport(_)) => {
           self.fast_forward_at_rule(stream, keep_comments);
         }
         ScanContext::SpecialValue(property) => {
@@ -724,11 +722,8 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
         .iter()
         .any(|item| !item.kind.is_mode_class())
       || stream.value_is_nested();
-    let import_semicolon = token.kind == TokenKind::Semicolon
-      && matches!(
-        self.scope,
-        Scope::InAtImport(_) | Scope::AtImportInvalid | Scope::AtNamespaceInvalid
-      );
+    let import_semicolon =
+      token.kind == TokenKind::Semicolon && matches!(self.scope, Scope::InAtImport(_));
     match RecoveryBoundary::at(token.kind, nested && !import_semicolon) {
       Some(RecoveryBoundary::Eof) => {
         if self.scan_context.scans_selectors()

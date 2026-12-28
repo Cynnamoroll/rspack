@@ -189,10 +189,10 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
     start: Pos,
     end: Pos,
   ) -> Option<()> {
-    if matches!(self.scope, Scope::InBlock)
-      && (self.selector_square_depth != 0
-        || self.balanced.last_component().is_some()
-        || matches!(
+    if self.selector_square_depth != 0
+      || self.balanced.last_component().is_some()
+      || (matches!(self.scope, Scope::InBlock)
+        && matches!(
           self.scan_context,
           ScanContext::GenericValue | ScanContext::SpecialValue(_)
         ))
@@ -320,6 +320,9 @@ impl<'s, W: HandleWarning<'s>> LexDependencies<'s, W> {
       } else {
         self.set_scan_context(stream, ScanContext::BlockItem);
       }
+    } else if matches!(self.scope, Scope::TopLevel) {
+      self.set_scan_context(stream, ScanContext::TopLevel);
+      self.is_next_rule_prelude = true;
     }
     Some(())
   }
